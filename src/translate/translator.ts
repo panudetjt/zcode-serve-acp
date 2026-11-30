@@ -310,6 +310,20 @@ export class FrameTranslator {
   private activeWorksCount = 0
   private pendingInteractionsCount = 0
 
+  // Reasoning deltas interleaved mid-text shred the Client's assistant
+  // message: its adapter closes the streaming assistant segment on every
+  // `agent_thought_chunk` (appendText cross-kind close, unguarded — the
+  // tool-call close has an ends-inside-code guard, this one has none), so a
+  // GLM answer that thinks between sentences arrived as dozens of one-line
+  // fragments (live: thread 50c34098, 30 พ.ย. 2026 — an 845-char step became
+  // ~60 client items). While an assistant row is actively streaming, thought
+  // suffixes are therefore deferred here (per reasoning rowId) and flushed at
+  // the next assistant boundary — settle, a new assistant row, turn end, or
+  // when a burst exceeds THOUGHT_DEFER_CAP.
+  private static readonly THOUGHT_DEFER_CAP = 4_000
+  private assistantStreamRowId?: number
+  private pendingThought = new Map<number, string>()
+
   // Child-session drill-down (feature: live subagent cards). The daemon does
   // NOT inline child rows — subagentRowSchema.childSessionId documents the
   // contract: "存在 → UI 可下钻订阅 conversation/<childSessionId>（不内嵌
@@ -334,10 +348,23 @@ export class FrameTranslator {
     this.pendingInteractionsCount = 0
     this.activeItemIds.clear()
     this.toolOutput.clear()
+    this.assistantStreamRowId = undefined
+    this.pendingThought.clear()
     this.childRowKind.clear()
     this.childRowText.clear()
     this.childToolLineDrawn.clear()
     this.childFailLineDrawn.clear()
+  }
+
+  /** Emit every deferred reasoning suffix as one thought chunk per row, in arrival order. */
+  private flushPendingThought(updates: AcpUpdate[]): void {
+    if (this.pendingThought.size === 0) return
+    for (const [rowId, text] of this.pendingThought) {
+      if (text.length > 0) {
+        updates.push({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+      }
+      this.pendingThought.delete(rowId)
+    }
   }
 
   getLatestActiveToolCallId(): string | undefined {
@@ -605,6 +632,8 @@ export class FrameTranslator {
             ? rec(control["lastError"])
             : undefined
         if (lastError !== undefined) {
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
           turnComplete = true
           turnFailed = true
           this.turnPhase = undefined
@@ -723,10 +752,28 @@ export class FrameTranslator {
             const isThought = kind.includes("reasoning") || kind.includes("thought")
             const isSubagent = kind === "subagent"
             if (!isSubagent) {
-              updates.push({
-                sessionUpdate: isThought ? "agent_thought_chunk" : "agent_message_chunk",
-                content: { type: "text", text: appendText }
-              })
+              if (isThought && this.assistantStreamRowId !== undefined) {
+                // Assistant text is streaming — hold the suffix back so the
+                // Client's assistant segment stays unbroken (see the class
+                // comment). Flush early when a burst grows past the cap so a
+                // long mid-answer thinking stretch still surfaces promptly.
+                const buffered = (this.pendingThought.get(rowId) ?? "") + appendText
+                this.pendingThought.set(rowId, buffered)
+                if (buffered.length >= FrameTranslator.THOUGHT_DEFER_CAP) {
+                  this.flushPendingThought(updates)
+                }
+              } else {
+                if (!isThought && kind.includes("assistant") && this.assistantStreamRowId !== rowId) {
+                  // Same boundary rule as the upsert path: a new assistant
+                  // row releases the previous step's deferred reasoning.
+                  this.flushPendingThought(updates)
+                  this.assistantStreamRowId = rowId
+                }
+                updates.push({
+                  sessionUpdate: isThought ? "agent_thought_chunk" : "agent_message_chunk",
+                  content: { type: "text", text: appendText }
+                })
+              }
             } else if (path === "summaryText") {
               // summaryText streams as a row path (streamablePathSchema,
               // server-core.js 3.19.0:4377) — surface it on the card as it
@@ -765,15 +812,21 @@ export class FrameTranslator {
         const state = (str(row.raw, "state") ?? "").toLowerCase()
         this.turnHeaderState = state
         if (state.includes("fail") || state.includes("error")) {
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
           turnComplete = true
           turnFailed = true
           this.turnPhase = undefined
           errorMessage = str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
         } else if (state.includes("interrupt") || state.includes("cancel")) {
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
           turnComplete = true
           turnCancelled = true
           this.turnPhase = undefined
         } else if (state.includes("complete") || state.includes("success") || state.includes("done")) {
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
           turnComplete = true
           this.turnPhase = undefined
         } else if (state.includes("running") || state.includes("start")) {
@@ -812,18 +865,44 @@ export class FrameTranslator {
         if (text.length > prev.length) {
           const suffix = text.slice(prev.length)
           this.rowText.set(rowId, text)
-          updates.push({
-            sessionUpdate: isAssistant ? "agent_message_chunk" : "agent_thought_chunk",
-            content: { type: "text", text: suffix }
-          })
+          if (isAssistant) {
+            // A new assistant rowId means the previous step is done — flush
+            // its deferred reasoning before the new step's first chunk so
+            // thought/text order stays readable.
+            if (this.assistantStreamRowId !== rowId) {
+              this.flushPendingThought(updates)
+              this.assistantStreamRowId = rowId
+            }
+            updates.push({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: suffix }
+            })
+          } else if (this.assistantStreamRowId !== undefined) {
+            // Mid-text reasoning: defer (see the class comment).
+            const buffered = (this.pendingThought.get(rowId) ?? "") + suffix
+            this.pendingThought.set(rowId, buffered)
+            if (buffered.length >= FrameTranslator.THOUGHT_DEFER_CAP) {
+              this.flushPendingThought(updates)
+            }
+          } else {
+            updates.push({
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: suffix }
+            })
+          }
         }
         const state = (str(row.raw, "state") ?? "").toLowerCase()
         if (state.includes("fail") || state.includes("error")) {
+          if (isAssistant) this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
           turnComplete = true
           turnFailed = true
           errorMessage = str(recAt(row.raw, "error"), "message") ?? "Assistant generation failed"
         } else if (state.includes("complete") && isAssistant) {
           assistantSettled = true
+          // The step's text is done — let any mid-text thinking surface now.
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
         }
         continue
       }
