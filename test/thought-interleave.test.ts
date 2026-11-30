@@ -63,11 +63,22 @@ describe("interleaved reasoning vs streaming assistant text", () => {
     updates.push(...t.fold(frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด", "streaming")])).updates)
     updates.push(...t.fold(frameOf([row("row.appended", 11, "reasoning", "", "streaming")])).updates)
     updates.push(...t.fold(frameOf([row("row.upserted", 11, "reasoning", "โค้ดฝั่งเราถูกต้อง", "streaming")])).updates)
-    updates.push(...t.fold(frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ", "streaming")])).updates)
-    updates.push(...t.fold(frameOf([row("row.upserted", 11, "reasoning", "โค้ดฝั่งเราถูกต้อง ต้องอธิบายให้ user", "streaming")])).updates)
-    updates.push(...t.fold(frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ ไม่ต้องแก้", "streaming")])).updates)
+    updates.push(
+      ...t.fold(frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ", "streaming")])).updates
+    )
+    updates.push(
+      ...t.fold(frameOf([row("row.upserted", 11, "reasoning", "โค้ดฝั่งเราถูกต้อง ต้องอธิบายให้ user", "streaming")]))
+        .updates
+    )
+    updates.push(
+      ...t.fold(
+        frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ ไม่ต้องแก้", "streaming")])
+      ).updates
+    )
     // settle
-    const settle = t.fold(frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ ไม่ต้องแก้", "complete")]))
+    const settle = t.fold(
+      frameOf([row("row.upserted", 10, "assistantText", "ตรวจแล้ว — โค้ด ฝั่งเราครบ ไม่ต้องแก้", "complete")])
+    )
     updates.push(...settle.updates)
 
     // The user-visible symptom, asserted at the bridge boundary: within the
