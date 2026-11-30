@@ -311,9 +311,25 @@ export function buildElicitationResolve(
     } else if (typeof firstAns === "string") {
       chosenOptionId = firstAns
     }
+    // The daemon reads elicitation answers only from its canonical keys —
+    // `content.answers[<question text>]` with `answer_<i>` fallbacks
+    // (interaction-broker.ts normalizePlanApprovalAnswer /
+    // normalizeAskUserQuestionAnswers). Our ACP form schema keys answers by
+    // property id (`q0`, …), so forward the values under the canonical keys
+    // too — an ExitPlanMode approval otherwise normalizes to no answer and the
+    // daemon records it as decision:"deny" (the plan-approve-goes-silent bug).
+    const answers: Record<string, unknown> = {}
+    const positional: Record<string, unknown> = {}
+    questions.forEach((q, i) => {
+      const raw = content[q.id] ?? content[q.question] ?? content[`answer_${i}`]
+      if (raw === undefined) return
+      positional[`answer_${i}`] = raw
+      answers[q.question] = raw
+    })
+    const resolvedContent = Object.keys(answers).length > 0 ? { ...content, ...positional, answers } : content
     return {
       action: "accept",
-      content,
+      content: resolvedContent,
       ...(chosenOptionId !== undefined ? { optionId: chosenOptionId } : {})
     }
   }
