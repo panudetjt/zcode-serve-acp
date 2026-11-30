@@ -69,6 +69,21 @@ interface BridgeSession {
   readonly dumpRef: Ref.Ref<boolean>
   /** A Turn the daemon started on its own (e.g. on a background task's completion) is in flight — its open tool parts are not orphans. */
   readonly foreignTurn: Ref.Ref<boolean>
+  /**
+   * Assistant text accumulated from a foreign Turn (one the daemon started
+   * with no `session/prompt` of ours in flight). The Client gates chunk
+   * updates to an in-flight prompt — its live-view rule drops
+   * `agent_message_chunk`/`agent_thought_chunk` once the last prompt settled
+   * (T3 AcpSessionRuntime: assistantUpdatesOpen closes on settle-drain) — so
+   * a daemon-initiated Turn streamed as chunks renders nothing: the daemon
+   * runs it, the Bridge forwards every frame, and the user still sees no
+   * trace (the watcher-wake report). flushForeignText turns the buffered text
+   * into one completed `tool_call` card at Turn end — the update surface the
+   * Client renders any time.
+   */
+  foreignText: string
+  /** Card sequence for flushForeignText toolCallIds — unique per session. */
+  foreignSeq: number
   /** A runtime restart this Bridge asked for is in progress: the lifecycle events it causes are expected. */
   readonly recovering: Ref.Ref<boolean>
 }
@@ -212,6 +227,33 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* log.debug(`[acp] failTurn: ${message}`)
       Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method: "session/prompt", message })))
     })
+
+  /**
+   * Flush a foreign Turn's buffered assistant text (bridge.foreignText) as one
+   * completed `tool_call` card. This is the only assistant-content surface the
+   * Client renders with no `session/prompt` in flight: chunk updates are
+   * dropped by its live-view gate once the last prompt settled, so a
+   * daemon-initiated Turn (background-task wake) streamed as chunks would be
+   * invisible even though every frame reached the Client (see BridgeSession.
+   * foreignText). Failures flush too — a partial report beats no report.
+   */
+  const flushForeignText = (bridge: BridgeSession): Effect.Effect<void, PlatformError> => {
+    const text = bridge.foreignText
+    bridge.foreignText = ""
+    if (text.length === 0) return Effect.void
+    bridge.foreignSeq += 1
+    return emitNotification("session/update", {
+      sessionId: bridge.id,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: `foreign_${bridge.foreignSeq}`,
+        title: "Background update",
+        kind: "other",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text } }]
+      }
+    })
+  }
 
   /**
    * The continuation prompt sent when a Turn's model response was cut by a
@@ -490,6 +532,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           bridge.lastUsage = result.usage
         }
         const turnNow = yield* Ref.get(bridge.turn)
+        // Updates to forward verbatim; a foreign Turn's list is rewritten below
+        // (its text is buffered for flushForeignText instead of streamed).
+        let emitUpdates = result.updates
         if (Option.isSome(turnNow)) {
           turnNow.value.sawUpdate = true
           if (
@@ -507,9 +552,30 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             bridge.foreignTurn,
             result.hasActiveWork && !result.turnComplete && !result.turnFailed && result.turnCancelled !== true
           )
+          // The Client renders chunk updates only under an in-flight prompt
+          // (see BridgeSession.foreignText): hold the foreign Turn's text back
+          // for the end-of-Turn flush and drop its reasoning — it has no
+          // renderable surface of its own out here.
+          emitUpdates = []
+          for (const update of result.updates) {
+            if (update.sessionUpdate === "agent_message_chunk") {
+              const content = update.content
+              if (
+                content !== undefined &&
+                !Array.isArray(content) &&
+                content.type === "text" &&
+                typeof content.text === "string"
+              ) {
+                bridge.foreignText += content.text
+              }
+              continue
+            }
+            if (update.sessionUpdate === "agent_thought_chunk") continue
+            emitUpdates.push(update)
+          }
         }
         const at = yield* Clock.currentTimeMillis
-        for (const update of result.updates) {
+        for (const update of emitUpdates) {
           if (!bridge.cardThrottle.shouldEmit(update, at)) {
             yield* log.debug(`[frame] coalesced ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
             continue
@@ -544,6 +610,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
               Effect.catchCause((cause) => log.warn(`[interaction] failed: ${renderError(cause)}`))
             )
           )
+        }
+        // A foreign Turn's buffered text becomes its card exactly when the Turn
+        // ends — complete, cancelled, or failed (a partial report beats none).
+        if (Option.isNone(turnNow) && (result.turnFailed || result.turnCancelled === true || result.turnComplete)) {
+          yield* flushForeignText(bridge)
         }
         if (result.turnFailed) {
           const msg = result.errorMessage ?? "Turn execution failed in daemon"
@@ -628,6 +699,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         // A runtime state change ends whatever Turn the daemon was running on
         // its own.
         yield* Ref.set(bridge.foreignTurn, false)
+        bridge.foreignText = ""
         const p = payload as { state?: string; lastError?: { message?: string; code?: string } | null; error?: string }
         if (p.state === "faulted" || p.lastError) {
           const msg = p.lastError?.message || p.error || "daemon session faulted"
@@ -650,6 +722,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     (reason: string): Effect.Effect<void> =>
       Effect.gen(function* () {
         yield* Ref.set(bridge.foreignTurn, false)
+        bridge.foreignText = ""
         const turnNow = yield* Ref.get(bridge.turn)
         if (Option.isSome(turnNow) && !turnNow.value.sawUpdate) {
           yield* failTurn(bridge, `Connection closed before response: ${reason}`)
@@ -796,6 +869,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         summaryFiber: Ref.makeUnsafe(Option.none()),
         dumpRef: Ref.makeUnsafe(false),
         foreignTurn: Ref.makeUnsafe(false),
+        foreignText: "",
+        foreignSeq: 0,
         recovering: Ref.makeUnsafe(false)
       }
       const serve = yield* deps.sessions.create(cwd, {
@@ -1010,6 +1085,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
           bridge.handledInteractions.clear()
           bridge.translator.startTurn()
+          // Whatever a foreign Turn left buffered is stale — our prompt owns
+          // the stream from here (a foreign Turn that was still ending when
+          // this prompt was sent had its frames flushed or dropped above).
+          bridge.foreignText = ""
           const sendResult = yield* bridge.serve
             .sendPrompt(attempt.prompt, attempt.modelSelection, attempt.attachments)
             .pipe(Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message })))

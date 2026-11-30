@@ -1442,4 +1442,73 @@ describe("AcpServer Effect handler", () => {
     const promptResult2 = (await Effect.runPromise(Fiber.join(promptFiber2))) as { stopReason: string }
     expect(promptResult2.stopReason).toBe("end_turn")
   }, 20_000)
+
+  test("foreign turn (no prompt in flight): assistant text buffers and flushes as one tool_call card at Turn end", async () => {
+    let capturedHandlers: any
+    const notifications: Array<{ method: string; params: any }> = []
+    const testServer = AcpServer.make({
+      sessions: {
+        create: (_cwd: string, handlers: any) => {
+          capturedHandlers = handlers
+          return Effect.succeed(mockSessionInstance)
+        }
+      } as unknown as ServeSessionFactory["Service"],
+      log: mockLog,
+      emitNotification: (method, params) => {
+        notifications.push({ method, params })
+        return Effect.void
+      },
+      clientRequest: () => Effect.die("unused"),
+      fallbackModels: Effect.succeed(sampleModels)
+    })
+
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "foreign-sess" }))
+
+    // A daemon-initiated Turn (background-task wake) streams assistant text
+    // with no prompt of ours in flight: chunk updates would be dropped by the
+    // Client's live-view gate, so the Bridge must hold them back.
+    const frame = (delta: Record<string, unknown>) =>
+      Effect.runPromise(capturedHandlers.onConversationFrame({ payload: { kind: "deltas", deltas: [delta] } }))
+
+    await frame({ op: "row.appended", row: { rowId: 7, kind: "reasoning", state: "running" } })
+    await frame({ op: "row.delta", rowId: 7, path: "text", append: "thinking" })
+    await frame({ op: "row.delta", rowId: 5, path: "text", append: "Hel" })
+    await frame({ op: "row.delta", rowId: 5, path: "text", append: "lo" })
+
+    const seen = () => notifications.filter((n) => n.method === "session/update").map((n) => n.params.update)
+    expect(seen().find((u) => u.sessionUpdate === "agent_message_chunk")).toBeUndefined()
+    expect(seen().find((u) => u.sessionUpdate === "agent_thought_chunk")).toBeUndefined()
+
+    // Turn end flushes the buffered text as one completed card, reasoning dropped.
+    await frame({ op: "row.appended", row: { rowId: 6, kind: "turnHeader", state: "complete" } })
+
+    const updates = seen()
+    expect(updates.find((u) => u.sessionUpdate === "agent_message_chunk")).toBeUndefined()
+    expect(updates.find((u) => u.sessionUpdate === "agent_thought_chunk")).toBeUndefined()
+    const card = updates.find(
+      (u) => u.sessionUpdate === "tool_call" && typeof u.toolCallId === "string" && u.toolCallId.startsWith("foreign_")
+    )
+    expect(card).toBeDefined()
+    expect(card.title).toBe("Background update")
+    expect(card.status).toBe("completed")
+    expect(card.content?.[0]?.content?.text).toBe("Hello")
+
+    // The next prompt resets the buffer — a stale flush must not leak into it.
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(testServer.handle("session/prompt", { sessionId: "foreign-sess", prompt: "Hi" }))
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    await Effect.runPromise(
+      capturedHandlers.onConversationFrame({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 8, kind: "turnHeader", state: "completedSuccess" } }]
+        }
+      })
+    )
+    const promptResult = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(promptResult.stopReason).toBe("end_turn")
+    const after = seen().filter((u) => u.sessionUpdate === "tool_call" && u.toolCallId?.startsWith("foreign_"))
+    expect(after).toHaveLength(1)
+  })
 })
