@@ -7,6 +7,7 @@
  * plus ZCODE_SERVE_ACP_DUMP for frame debug dumps. Every other module reads env
  * through the helpers here so new call sites stay greppable in one place.
  */
+import { readFileSync } from "node:fs"
 
 export const envDebug = (): boolean => process.env.ZCODE_SERVE_ACP_DEBUG === "1"
 
@@ -16,8 +17,28 @@ export const envDataOverride = (): string | undefined => process.env.ZCODE_DATA_
 
 export const envHome = (): string | undefined => process.env.HOME
 
-/** True when the Bridge runs inside WSL; used to translate Windows session paths. */
-export const envWsl = (): boolean => process.env.WSL_DISTRO_NAME !== undefined
+const WSL_KERNEL_MARKER = "microsoft"
+
+/** The WSL kernel release carries "microsoft"; exported for the detection test. */
+export const isWslKernel = (release: string): boolean => release.toLowerCase().includes(WSL_KERNEL_MARKER)
+
+/** Read the kernel release; injectable so the fallback path is testable. */
+export const readKernelRelease = (read: (path: string) => string = (path) => readFileSync(path, "utf8")): string => {
+  try {
+    return read("/proc/sys/kernel/osrelease")
+  } catch {
+    return ""
+  }
+}
+
+/**
+ * True when the Bridge runs inside WSL. `WSL_DISTRO_NAME` is enough for a normal
+ * launch; the kernel marker covers ssh/systemd launches where it is unset.
+ */
+export const envWsl = (): boolean => process.env.WSL_DISTRO_NAME !== undefined || isWslKernel(readKernelRelease())
+
+/** The running distro name, when WSL exports it. */
+export const envWslDistro = (): string | undefined => process.env.WSL_DISTRO_NAME
 
 export const envServerRoot = (): string | undefined => process.env.ZCODE_SERVER_ROOT
 

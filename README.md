@@ -63,10 +63,12 @@ accumulate.
 
 When the Bridge runs in WSL and the ACP client runs on Windows (OpenBot, T3
 Code), the client sends a Windows workspace path such as
-`C:\Users\me\project`. The Bridge maps it to `/mnt/c/Users/me/project` when
-`WSL_DISTRO_NAME` is set, so the daemon receives an absolute POSIX path. A
-client that asks for ACP v1 receives `protocolVersion: 1`; a v2 client
-receives `2`.
+`C:\Users\me\project`. The Bridge maps it to `/mnt/c/Users/me/project`, and
+maps `\\wsl$\<distro>\...` / `\\wsl.localhost\<distro>\...` to the distro path
+when the UNC names the running distro, so the daemon receives an absolute
+POSIX path. WSL is detected from `WSL_DISTRO_NAME`, with the WSL kernel as the
+fallback for ssh/systemd launches. A client that asks for ACP v1 receives
+`protocolVersion: 1`; a v2 client receives `2`.
 
 ## Requirements
 

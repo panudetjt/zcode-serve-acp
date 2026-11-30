@@ -9,7 +9,7 @@
 const WINDOWS_DRIVE = /^([A-Za-z]):[\\/](.*)$/
 const WSL_UNC = /^\\\\wsl(?:\$|\.localhost)\\([^\\]+)\\(.*)$/
 
-export const toWslPath = (path: string): string => {
+export const toWslPath = (path: string, currentDistro?: string): string => {
   const drive = WINDOWS_DRIVE.exec(path)
   if (drive !== null) {
     const letter = drive[1]
@@ -20,10 +20,14 @@ export const toWslPath = (path: string): string => {
   }
   const unc = WSL_UNC.exec(path)
   if (unc !== null) {
+    const distro = unc[1]
     const rest = unc[2]
-    if (rest !== undefined) return `/${rest.replaceAll("\\", "/")}`
+    if (distro !== undefined && rest !== undefined && (currentDistro === undefined || distro === currentDistro)) {
+      return `/${rest.replaceAll("\\", "/")}`
+    }
   }
   return path
 }
 
-export const sessionPath = (path: string, wsl: boolean): string => (wsl ? toWslPath(path) : path)
+export const sessionPath = (path: string, wsl: boolean, currentDistro?: string): string =>
+  wsl ? toWslPath(path, currentDistro) : path

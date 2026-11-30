@@ -117,6 +117,29 @@ describe("AcpServer Effect handler", () => {
     expect(capturedCwd).toBe("/mnt/c/Users/jame/project")
   })
 
+  test("session/new leaves a UNC path for another distro alone", async () => {
+    let capturedCwd: string | undefined
+    const wslServer = AcpServer.make({
+      sessions: {
+        create: (cwd: string) => {
+          capturedCwd = cwd
+          return Effect.succeed(mockSessionInstance)
+        }
+      } as unknown as ServeSessionFactory["Service"],
+      log: mockLog,
+      emitNotification: () => Effect.void,
+      clientRequest: () => Effect.die(new Error("not implemented")),
+      fallbackModels: Effect.succeed(sampleModels),
+      wsl: () => true,
+      wslDistro: () => "Ubuntu-24.04"
+    })
+
+    await Effect.runPromise(
+      wslServer.handle("session/new", { cwd: "\\\\wsl$\\Debian\\home\\jame\\project", sessionId: "sess-other" })
+    )
+    expect(capturedCwd).toBe("\\\\wsl$\\Debian\\home\\jame\\project")
+  })
+
   test("session/new and session/load accept mcpServers and pass them to ServeSession; an empty list keeps the session's", async () => {
     let capturedCreateMcpServers: unknown
     let capturedSetMcpServers: unknown
