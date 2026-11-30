@@ -25,6 +25,7 @@ import { Log } from "./log.ts"
 import { fallbackModels } from "./models.ts"
 import { BridgeExit } from "./serve/bridge.ts"
 import { Daemon } from "./serve/daemon.ts"
+import { DeadStreamProbe } from "./serve/deadstream.ts"
 import { SessionRecovery } from "./serve/recovery.ts"
 import { ServeSessionFactory } from "./serve/session.ts"
 import { BunSqlite } from "./serve/sqlite-bun.ts"
@@ -46,6 +47,7 @@ const Main = Effect.gen(function* () {
   const log = yield* Log
   const fs = yield* FileSystem
   const recovery = yield* SessionRecovery
+  const deadStreamProbe = yield* DeadStreamProbe
 
   // One serialized writer for every outbound frame, plus the pending map for
   // client→server requests we send (permission/elicitation asks).
@@ -59,6 +61,7 @@ const Main = Effect.gen(function* () {
     sessions,
     log,
     recovery,
+    deadStreamProbe,
     emitNotification: (method, params) => transport.writeLine(notification(method, params)),
     clientRequest: transport.clientRequest,
     fallbackModels: fallbackModels.pipe(Effect.provideService(FileSystem, fs))
@@ -69,15 +72,17 @@ const Main = Effect.gen(function* () {
   yield* runInboundLoop({ stdin: stdio.stdin, transport, log, handle: acp.handle })
 })
 
-const AppLayer = Layer.mergeAll(ServeSessionFactory.layerNoDeps, SessionRecovery.layerNoDeps).pipe(
-  Layer.provide(Daemon.layer),
-  Layer.provide(BridgeExit.layer),
-  Layer.provide(PlatformLayer)
-)
+const AppLayer = Layer.mergeAll(
+  ServeSessionFactory.layerNoDeps,
+  SessionRecovery.layerNoDeps,
+  DeadStreamProbe.layerNoDeps
+).pipe(Layer.provide(Daemon.layer), Layer.provide(BridgeExit.layer), Layer.provide(PlatformLayer))
 
 const program: Effect.Effect<void, PlatformError, never> = Effect.provide(
   Main,
-  Layer.merge(AppLayer, PlatformLayer) as Layer.Layer<Stdio | ServeSessionFactory | Log | FileSystem | SessionRecovery>
+  Layer.merge(AppLayer, PlatformLayer) as Layer.Layer<
+    Stdio | ServeSessionFactory | Log | FileSystem | SessionRecovery | DeadStreamProbe
+  >
 )
 
 BunRuntime.runMain(program)
