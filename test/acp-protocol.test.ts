@@ -27,6 +27,13 @@ describe("ACP protocol - MCP capabilities and schema", () => {
     expect(init.agentCapabilities).toEqual(init.capabilities)
   })
 
+  test("buildInitializeResult returns v1 when the client asks for v1", () => {
+    const init = buildInitializeResult(1)
+    expect(init.protocolVersion).toBe(1)
+    expect(init.agentInfo).toEqual(init.info)
+    expect(init.agentCapabilities).toEqual(init.capabilities)
+  })
+
   test("McpServerSchema validates HTTP, SSE, and Stdio schemas", () => {
     const decode = Schema.decodeUnknownSync(McpServerSchema)
 

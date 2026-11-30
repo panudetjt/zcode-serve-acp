@@ -16,6 +16,9 @@ export const envDataOverride = (): string | undefined => process.env.ZCODE_DATA_
 
 export const envHome = (): string | undefined => process.env.HOME
 
+/** True when the Bridge runs inside WSL; used to translate Windows session paths. */
+export const envWsl = (): boolean => process.env.WSL_DISTRO_NAME !== undefined
+
 export const envServerRoot = (): string | undefined => process.env.ZCODE_SERVER_ROOT
 
 export const envServeBin = (): string | undefined => process.env.ZCODE_SERVE_BIN

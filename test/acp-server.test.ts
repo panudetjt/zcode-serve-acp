@@ -85,6 +85,38 @@ describe("AcpServer Effect handler", () => {
     expect(res.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: true })
   })
 
+  test("initialize honors the client's requested ACP version", async () => {
+    const v1 = (await Effect.runPromise(server.handle("initialize", { protocolVersion: 1 }))) as {
+      protocolVersion: number
+    }
+    expect(v1.protocolVersion).toBe(1)
+
+    const v2 = (await Effect.runPromise(server.handle("initialize", { protocolVersion: 2 }))) as {
+      protocolVersion: number
+    }
+    expect(v2.protocolVersion).toBe(2)
+  })
+
+  test("session/new maps a Windows cwd to a WSL path", async () => {
+    let capturedCwd: string | undefined
+    const wslServer = AcpServer.make({
+      sessions: {
+        create: (cwd: string) => {
+          capturedCwd = cwd
+          return Effect.succeed(mockSessionInstance)
+        }
+      } as unknown as ServeSessionFactory["Service"],
+      log: mockLog,
+      emitNotification: () => Effect.void,
+      clientRequest: () => Effect.die(new Error("not implemented")),
+      fallbackModels: Effect.succeed(sampleModels),
+      wsl: () => true
+    })
+
+    await Effect.runPromise(wslServer.handle("session/new", { cwd: "C:\\Users\\jame\\project", sessionId: "sess-wsl" }))
+    expect(capturedCwd).toBe("/mnt/c/Users/jame/project")
+  })
+
   test("session/new and session/load accept mcpServers and pass them to ServeSession; an empty list keeps the session's", async () => {
     let capturedCreateMcpServers: unknown
     let capturedSetMcpServers: unknown
