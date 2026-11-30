@@ -7,7 +7,7 @@
  */
 
 const WINDOWS_DRIVE = /^([A-Za-z]):[\\/](.*)$/
-const WSL_UNC = /^\\\\wsl\$\\([^\\]+)\\(.*)$/
+const WSL_UNC = /^\\\\wsl(?:\$|\.localhost)\\([^\\]+)\\(.*)$/
 
 export const toWslPath = (path: string): string => {
   const drive = WINDOWS_DRIVE.exec(path)

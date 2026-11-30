@@ -9,6 +9,7 @@ describe("ACP session paths", () => {
 
   test("maps a \\\\wsl$ UNC path to the distro path", () => {
     expect(toWslPath("\\\\wsl$\\Ubuntu-24.04\\home\\jame\\app")).toBe("/home/jame/app")
+    expect(toWslPath("\\\\wsl.localhost\\Ubuntu-24.04\\home\\jame\\app")).toBe("/home/jame/app")
   })
 
   test("leaves POSIX paths unchanged", () => {
