@@ -104,10 +104,17 @@ describe("elicitation/create translation", () => {
       { action: "accept", content: { q0: "เปิด MCP browser-use ให้ผม (Recommended)" } },
       questions
     )
-    expect(resolve).toEqual({
-      action: "accept",
-      content: { q0: "เปิด MCP browser-use ให้ผม (Recommended)" },
-      optionId: "เปิด MCP browser-use ให้ผม (Recommended)"
+    expect(resolve.action).toBe("accept")
+    expect(resolve.optionId).toBe("เปิด MCP browser-use ให้ผม (Recommended)")
+    // Forwarded under the daemon's canonical keys (answers[questionText] /
+    // answer_0) alongside the original ACP content.
+    expect(resolve.content).toMatchObject({
+      q0: "เปิด MCP browser-use ให้ผม (Recommended)",
+      answer_0: "เปิด MCP browser-use ให้ผม (Recommended)",
+      answers: {
+        "Browser tool ที่ใช้ capture ไม่มีใน session นี้ — จะให้ผมเดินหน้าทางไหม?":
+          "เปิด MCP browser-use ให้ผม (Recommended)"
+      }
     })
   })
 
@@ -118,6 +125,86 @@ describe("elicitation/create translation", () => {
     const resolve = buildElicitationResolve({ action: "cancel" }, questions)
     expect(resolve).toEqual({ action: "cancel", optionId: "deny" })
     expect(buildElicitationResolve({ action: "decline" }, questions)).toEqual({ action: "decline", optionId: "deny" })
+  })
+
+  it("rekeys plan-approval answers into the daemon's canonical answer keys", () => {
+    // Exact pending-interaction payload the daemon emits for ExitPlanMode plan
+    // approval (interaction-broker.ts interactionRequestUserInput +
+    // createExitPlanModeApprovalQuestion).
+    const payload = {
+      kind: "userInput",
+      prompt: "Plan ready for review",
+      toolName: "ExitPlanMode",
+      input: { plan: "1. fix it" },
+      questions: [
+        {
+          header: "Plan",
+          question: "Review this implementation plan.",
+          options: [
+            {
+              label: "Approve",
+              value: "approve",
+              description: "Exit plan mode and start implementation."
+            }
+          ]
+        }
+      ],
+      schema: { interaction: "plan_approval" }
+    }
+    const questions = extractElicitationQuestions(interaction(payload))
+    const params = buildElicitationParams("sess_1", questions, payload)
+    // The ACP client answers the form with content keyed by the schema
+    // property name the bridge itself invented ("q0").
+    const answer = { action: "accept", content: { q0: "approve" } }
+    void Object.keys(params.requestedSchema.properties)
+    const resolve = buildElicitationResolve(answer, questions)
+    expect(resolve.action).toBe("accept")
+    // The daemon's planApprovalResponseToBrokerResult reads
+    // content.answers[<question text>] ?? content.answer_0 ?? content.answer.
+    // Any other key (like "q0") normalizes to undefined and the approval is
+    // recorded as decision:"deny" — the user's approve click then silently
+    // leaves the session in plan mode.
+    expect(resolve.content).toMatchObject({ answer_0: "approve" })
+    expect(resolve.content).toMatchObject({ answers: { "Review this implementation plan.": "approve" } })
+  })
+
+  it("rekeys AskUserQuestion answers into content.answers keyed by question text", () => {
+    // The daemon's normalizeAskUserQuestionAnswers maps answers back onto the
+    // tool input's question texts via content.answers[questionText] (with
+    // answer_<i> as fallback) — the schema property names never reach it.
+    const payload = {
+      kind: "userInput",
+      toolName: "AskUserQuestion",
+      input: {
+        questions: [
+          {
+            header: "Deploy",
+            question: "Deploy now?",
+            multiSelect: false,
+            options: [
+              { label: "yes", description: "ship it" },
+              { label: "no", description: "wait" }
+            ]
+          }
+        ]
+      },
+      questions: [
+        {
+          header: "Deploy",
+          question: "Deploy now?",
+          multiSelect: false,
+          options: [
+            { label: "yes", value: "yes", description: "ship it" },
+            { label: "no", value: "no", description: "wait" }
+          ]
+        }
+      ]
+    }
+    const questions = extractElicitationQuestions(interaction(payload))
+    const resolve = buildElicitationResolve({ action: "accept", content: { q0: "yes" } }, questions)
+    expect(resolve.action).toBe("accept")
+    expect(resolve.content).toMatchObject({ answers: { "Deploy now?": "yes" } })
+    expect(resolve.content).toMatchObject({ answer_0: "yes" })
   })
 
   it("extracts ExitPlanMode into an approve/reject form", () => {
