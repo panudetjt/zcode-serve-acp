@@ -31,7 +31,12 @@ export interface InitializeResult {
   authMethods: Array<{ id: string; name: string; description: string }>
 }
 
-export const buildInitializeResult = (): InitializeResult => {
+/**
+ * The Bridge speaks v2 and also serves v1 clients: an ACP v1 client
+ * (OpenBot) must receive `protocolVersion: 1`, or it refuses the handshake.
+ */
+export const buildInitializeResult = (requestedVersion?: number): InitializeResult => {
+  const protocolVersion = requestedVersion === 1 ? 1 : 2
   const info = { name: "zcode-serve-acp", title: "ZCode (serve daemon)", version: BRIDGE_VERSION }
   const capabilities = {
     loadSession: true,
@@ -40,7 +45,7 @@ export const buildInitializeResult = (): InitializeResult => {
     mcpCapabilities: { http: true, sse: true }
   }
   return {
-    protocolVersion: 2,
+    protocolVersion,
     agentInfo: info,
     agentCapabilities: capabilities,
     info,

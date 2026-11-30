@@ -18,7 +18,7 @@ import type { PlatformError } from "effect/PlatformError"
 import type { DiscoveredSkill } from "../serve/session.ts"
 import type { SessionRecovery } from "../serve/recovery.ts"
 import type { DeadStreamCut, DeadStreamProbe } from "../serve/deadstream.ts"
-import { envDump } from "../config.ts"
+import { envDump, envWsl, envWslDistro } from "../config.ts"
 import { ServeSessionFactory, type AvailableModel, type PromptAttachment, type ServeSession } from "../serve/session.ts"
 import { AcpMethodError, ClientRequestError, renderError, tolerate } from "../errors.ts"
 import { Log } from "../log.ts"
@@ -33,6 +33,7 @@ import {
   type McpServer,
   type ModelSelection
 } from "./protocol.ts"
+import { sessionPath } from "./paths.ts"
 import {
   buildElicitationParams,
   buildElicitationResolve,
@@ -139,6 +140,10 @@ export interface AcpServerDeps {
    * arrived within it. Injectable so tests don't wait out the real 180s.
    */
   readonly turnTimeoutMs?: number
+  /** True when the Bridge runs inside WSL — Windows session paths are mapped to /mnt. */
+  readonly wsl?: () => boolean
+  /** The running WSL distro, when known — UNC paths for another distro are left alone. */
+  readonly wslDistro?: () => string | undefined
 }
 
 export class AcpServer extends Context.Service<
@@ -172,6 +177,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const { log, emitNotification, clientRequest } = deps
   // Read at construction (not import) time so tests can flip the env per server.
   const dumpFrames = envDump()
+  const wsl = deps.wsl ?? envWsl
+  const wslDistro = deps.wslDistro ?? envWslDistro
   const turnTimeoutMs = deps.turnTimeoutMs ?? 180_000
 
   const getSession = (sessionId: string): Effect.Effect<BridgeSession, AcpMethodError> =>
@@ -1002,7 +1009,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     Effect.gen(function* () {
       switch (method) {
         case "initialize": {
-          return buildInitializeResult()
+          const requestedVersion = typeof params.protocolVersion === "number" ? params.protocolVersion : undefined
+          return buildInitializeResult(requestedVersion)
         }
         case "auth/authenticate": {
           // The daemon owns credentials — nothing to do.
@@ -1011,7 +1019,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         case "session/load":
         case "session/resume":
         case "session/new": {
-          const cwd = typeof params.cwd === "string" && params.cwd !== "" ? params.cwd : process.cwd()
+          const rawCwd = typeof params.cwd === "string" && params.cwd !== "" ? params.cwd : process.cwd()
+          const cwd = sessionPath(rawCwd, wsl(), wslDistro())
           const existingId =
             typeof params.sessionId === "string" && params.sessionId !== "" ? params.sessionId : undefined
           const bridge = existingId !== undefined ? bridgeSessions.get(existingId) : undefined
