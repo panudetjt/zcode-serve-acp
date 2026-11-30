@@ -17,6 +17,7 @@ import { FileSystem } from "effect/FileSystem"
 import type { PlatformError } from "effect/PlatformError"
 import type { DiscoveredSkill } from "../serve/session.ts"
 import type { SessionRecovery } from "../serve/recovery.ts"
+import type { DeadStreamCut, DeadStreamProbe } from "../serve/deadstream.ts"
 import { envDump } from "../config.ts"
 import { ServeSessionFactory, type AvailableModel, type PromptAttachment, type ServeSession } from "../serve/session.ts"
 import { AcpMethodError, ClientRequestError, renderError, tolerate } from "../errors.ts"
@@ -89,12 +90,26 @@ interface TurnState {
   emittedContent: boolean
   /** The single transparent retry of issue #21 has been used. */
   retried: boolean
+  /** Dead-stream continuations already reserved under this `session/prompt`. */
+  continuations: number
+  /**
+   * A dead-stream continuation was forked and its daemon Turn has not shown
+   * its first frame yet. Set synchronously at fork time (like `retried`) so a
+   * duplicate turn-complete frame can neither re-fork nor end the turn early.
+   */
+  continuationPending: boolean
 }
 
 export interface AcpServerDeps {
   readonly sessions: ServeSessionFactory["Service"]
   readonly log: Log["Service"]
   readonly recovery?: SessionRecovery["Service"]
+  /**
+   * Detects a Turn whose model response was cut by a dead provider stream
+   * (persisted `finish: "other"`) so the Bridge can continue it — optional;
+   * without it a dead stream ends the Turn cut off, as before.
+   */
+  readonly deadStreamProbe?: DeadStreamProbe["Service"]
   /** JSON-RPC notification to the client over stdout — the only genuine failure escape. */
   readonly emitNotification: (method: string, params: unknown) => Effect.Effect<void, PlatformError>
   /** request TO the ACP client (elicitation/create, session/request_permission) */
@@ -197,6 +212,90 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* log.debug(`[acp] failTurn: ${message}`)
       Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method: "session/prompt", message })))
     })
+
+  /**
+   * The continuation prompt sent when a Turn's model response was cut by a
+   * dead provider stream (see serve/deadstream.ts). Wording mirrors the
+   * daemon's own output-token continuation prompt (zcode source
+   * `runtime/methods/turn-output-token-continuation.ts`,
+   * OUTPUT_TOKEN_CONTINUE_PROMPT) so the model treats it the same way — resume
+   * mid-thought, no recap.
+   */
+  const CONTINUATION_PROMPT =
+    "Output token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces."
+
+  /**
+   * Continuations per `session/prompt` — the daemon's own cap for the same
+   * recovery (MAX_OUTPUT_TOKEN_CONTINUATIONS). A provider that keeps cutting
+   * cannot loop the Bridge forever.
+   */
+  const AUTO_CONTINUE_CAP = 3
+
+  /**
+   * The dead-stream continuation: a daemon Turn finalized successfully, but
+   * its last assistant message carries `finish: "other"` — the stream died
+   * mid-generation and the daemon had no recovery for that shape. Send the
+   * continuation prompt as one more daemon Turn under the SAME
+   * `session/prompt` (the issue #21 retry pattern), so the Client's answer
+   * continues instead of stopping cut off. Probe and send run detached from
+   * the channel pump; the pending quiet window is disarmed first, or it would
+   * end the Turn during the send→first-frame gap.
+   */
+  const onTurnComplete = (bridge: BridgeSession): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const probe = deps.deadStreamProbe
+      const active = yield* Ref.get(bridge.turn)
+      if (
+        probe === undefined ||
+        Option.isNone(active) ||
+        active.value.continuationPending ||
+        active.value.continuations >= AUTO_CONTINUE_CAP
+      ) {
+        return yield* endTurn(bridge, "end_turn")
+      }
+      const state = active.value
+      const daemonSessionId = yield* bridge.serve.getDaemonSessionId
+      if (daemonSessionId === undefined) return yield* endTurn(bridge, "end_turn")
+      const probed = yield* Effect.exit(probe.probeTurn(daemonSessionId))
+      if (Exit.isFailure(probed)) {
+        yield* log.debug(`[dead-stream] probe failed — ending turn: ${renderError(Cause.squash(probed.cause))}`)
+        return yield* endTurn(bridge, "end_turn")
+      }
+      const cut = probed.value
+      if (cut === undefined) return yield* endTurn(bridge, "end_turn")
+      // Reserved synchronously (cap + duplicate guard) before the fork, like
+      // issue #21's `retried`.
+      state.continuations += 1
+      state.continuationPending = true
+      yield* clearQuiet(bridge)
+      yield* Effect.forkDetach(autoContinueTurn(bridge, state, cut))
+    })
+
+  const autoContinueTurn = (bridge: BridgeSession, state: TurnState, cut: DeadStreamCut): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      bridge.handledInteractions.clear()
+      bridge.translator.startTurn()
+      state.sawUpdate = false
+      yield* log.warn(
+        `[dead-stream] daemon turn ended mid-response (finish=${cut.finish}, ${cut.textLength} chars persisted, message ${cut.messageId}) — auto-continuing (${state.continuations}/${AUTO_CONTINUE_CAP})`
+      )
+      const sent = yield* Effect.exit(
+        bridge.serve.sendPrompt(CONTINUATION_PROMPT, state.attempt.modelSelection, undefined)
+      )
+      if (Exit.isFailure(sent)) {
+        return yield* failTurn(bridge, `Auto-continuation failed: ${renderError(Cause.squash(sent.cause))}`)
+      }
+      yield* log.debug(`[dead-stream] continuation sent (inputId=${sent.value.inputId})`)
+    }).pipe(
+      // Detached (like recoverAndRetry): nothing else observes a defect here,
+      // and the prompt must not be left waiting on a Turn that will never end.
+      Effect.catchCause((cause) =>
+        Effect.gen(function* () {
+          yield* log.warn(`[dead-stream] continuation defect: ${renderError(cause)}`)
+          yield* failTurn(bridge, `Auto-continuation failed: ${renderError(cause)}`)
+        })
+      )
+    )
 
   /**
    * `session/update` kinds through which the assistant did visible work. A Turn
@@ -393,6 +492,14 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         const turnNow = yield* Ref.get(bridge.turn)
         if (Option.isSome(turnNow)) {
           turnNow.value.sawUpdate = true
+          if (
+            turnNow.value.continuationPending &&
+            (result.updates.length > 0 || result.hasActiveWork || result.assistantSettled)
+          ) {
+            // The continuation Turn is streaming — completion frames of it may
+            // be probed again; the guard above must stand down (see TurnState).
+            turnNow.value.continuationPending = false
+          }
         } else {
           // Outside a Turn this Bridge started, only the frames tell whether
           // the daemon is running one of its own.
@@ -463,7 +570,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return
         }
         if (result.turnComplete) {
-          yield* endTurn(bridge, "end_turn")
+          yield* onTurnComplete(bridge)
           return
         }
         if (result.hasActiveWork) {
@@ -912,7 +1019,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             sawUpdate: false,
             attempt,
             emittedContent: false,
-            retried: false
+            retried: false,
+            continuations: 0,
+            continuationPending: false
           }
           yield* Ref.set(bridge.turn, Option.some(state))
           state.initialGuard = yield* Effect.forkScoped(
