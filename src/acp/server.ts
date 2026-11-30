@@ -12,7 +12,7 @@
  * flag feeding the 180s initial-response guard, and a quiet-window fiber —
  * interrupt on take, exactly the old clear-timers-then-resolve order.
  */
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref } from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref } from "effect"
 import { FileSystem } from "effect/FileSystem"
 import type { PlatformError } from "effect/PlatformError"
 import type { DiscoveredSkill } from "../serve/session.ts"
@@ -45,11 +45,14 @@ import {
   readPermissionServerRequest
 } from "./interactions.ts"
 import { FrameTranslator, type PendingInteraction, type TurnUsage } from "../translate/translator.ts"
+import { SubagentCardThrottle } from "./card-throttle.ts"
 
 interface BridgeSession {
   readonly id: string
   serve: ServeSession
   readonly translator: FrameTranslator
+  /** Coalesces live subagent-card in-progress updates (full-state — dropping intermediates is safe). */
+  readonly cardThrottle: SubagentCardThrottle
   models: AvailableModel[]
   skills: DiscoveredSkill[]
   slashCommands?: Array<{ name: string; description?: string }>
@@ -398,7 +401,12 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             result.hasActiveWork && !result.turnComplete && !result.turnFailed && result.turnCancelled !== true
           )
         }
+        const at = yield* Clock.currentTimeMillis
         for (const update of result.updates) {
+          if (!bridge.cardThrottle.shouldEmit(update, at)) {
+            yield* log.debug(`[frame] coalesced ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
+            continue
+          }
           yield* log.debug(`[frame] emit ${update.sessionUpdate}`)
           yield* emitNotification("session/update", { sessionId: bridge.id, update })
           if (Option.isSome(turnNow) && CONTENT_UPDATES.has(update.sessionUpdate)) {
@@ -488,11 +496,18 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         if (Option.isSome(turnNow)) {
           turnNow.value.sawUpdate = true
         }
+        let emitted = 0
+        const at = yield* Clock.currentTimeMillis
         for (const update of result.updates) {
+          if (!bridge.cardThrottle.shouldEmit(update, at)) {
+            yield* log.debug(`[child-frame] coalesced ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
+            continue
+          }
+          emitted++
           yield* log.debug(`[child-frame] emit ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
           yield* emitNotification("session/update", { sessionId: bridge.id, update })
         }
-        if (result.updates.length > 0) {
+        if (emitted > 0) {
           yield* clearQuiet(bridge)
         }
       })
@@ -665,6 +680,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         // a sink that writes now — `void log.debug(...)` would only build the
         // Effect and drop the line. Same gate and stderr sink.
         translator: new FrameTranslator((...parts) => log.debugSync(...parts)),
+        cardThrottle: new SubagentCardThrottle(),
         models: [],
         skills: [],
         handledInteractions: new Set<string>(),
