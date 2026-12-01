@@ -126,16 +126,18 @@ const describe = (update) => {
 const request = (method, params, timeoutMs = 300_000) => {
   const id = nextId++
   return new Promise((resolve, reject) => {
-    pending.set(id, (msg) =>
-      msg.error ? reject(new Error(`${method}: ${JSON.stringify(msg.error)}`)) : resolve(msg.result)
-    )
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id)
         reject(new Error(`${method} timed out after ${timeoutMs}ms`))
       }
     }, timeoutMs)
+    pending.set(id, (msg) => {
+      clearTimeout(timer)
+      if (msg.error) reject(new Error(`${method}: ${JSON.stringify(msg.error)}`))
+      else resolve(msg.result)
+    })
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
   })
 }
 

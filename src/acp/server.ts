@@ -114,6 +114,14 @@ interface TurnState {
    * duplicate turn-complete frame can neither re-fork nor end the turn early.
    */
   continuationPending: boolean
+  /**
+   * The daemon's foreground Turn finished while one or more background
+   * subagents spawned under this `session/prompt` were still running (or had a
+   * result queued for a wake Turn). Keeping the prompt open lets live child
+   * frames, settling subagent cards, and the daemon's wake Turn(s) stream to
+   * the Client instead of being dropped after `session/prompt` settles.
+   */
+  awaitingSubagents: boolean
 }
 
 export interface AcpServerDeps {
@@ -140,6 +148,11 @@ export interface AcpServerDeps {
    * arrived within it. Injectable so tests don't wait out the real 180s.
    */
   readonly turnTimeoutMs?: number
+  /**
+   * Grace window in ms after the last background subagent settles while no
+   * wake Turn has started yet. Injectable so tests don't wait out the real 5s.
+   */
+  readonly subagentWakeGraceMs?: number
   /** True when the Bridge runs inside WSL — Windows session paths are mapped to /mnt. */
   readonly wsl?: () => boolean
   /** The running WSL distro, when known — UNC paths for another distro are left alone. */
@@ -180,6 +193,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const wsl = deps.wsl ?? envWsl
   const wslDistro = deps.wslDistro ?? envWslDistro
   const turnTimeoutMs = deps.turnTimeoutMs ?? 180_000
+  const subagentWakeGraceMs = deps.subagentWakeGraceMs ?? 5_000
 
   const getSession = (sessionId: string): Effect.Effect<BridgeSession, AcpMethodError> =>
     Effect.gen(function* () {
@@ -325,6 +339,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       bridge.handledInteractions.clear()
       bridge.translator.startTurn()
       state.sawUpdate = false
+      state.awaitingSubagents = false
       yield* log.warn(
         `[dead-stream] daemon turn ended mid-response (finish=${cut.finish}, ${cut.textLength} chars persisted, message ${cut.messageId}) — auto-continuing (${state.continuations}/${AUTO_CONTINUE_CAP})`
       )
@@ -436,6 +451,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       bridge.handledInteractions.clear()
       bridge.translator.startTurn()
       state.sawUpdate = false
+      state.awaitingSubagents = false
       const sent = yield* Effect.exit(
         bridge.serve.sendPrompt(state.attempt.prompt, state.attempt.modelSelection, state.attempt.attachments)
       )
@@ -469,6 +485,34 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         Effect.sleep("5 seconds").pipe(Effect.flatMap(() => endTurn(bridge, "assistant settled + quiet")))
       )
       yield* Ref.set(bridge.quietFiber, Option.some(quiet))
+    })
+
+  /**
+   * Grace window armed once all background subagents have settled while no
+   * daemon wake Turn has started yet. Normally the daemon opens its
+   * `<task-notification>` wake Turn within milliseconds (which clears this
+   * fiber); if none arrives (e.g. an externally cancelled subagent), the prompt
+   * still ends cleanly. Idempotent while armed so unrelated metadata frames
+   * (`usage_update`) do not push out the deadline.
+   */
+  const armSubagentWakeGrace = (bridge: BridgeSession): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const current = yield* Ref.get(bridge.quietFiber)
+      if (Option.isSome(current)) return
+      const grace = yield* Effect.forkDetach(
+        Effect.sleep(subagentWakeGraceMs).pipe(
+          Effect.flatMap(() =>
+            Effect.gen(function* () {
+              yield* Ref.set(bridge.quietFiber, Option.none())
+              if (bridge.translator.hasRunningBackgroundSubagents() || bridge.translator.hasForegroundTurn()) {
+                return
+              }
+              yield* endTurn(bridge, "end_turn")
+            })
+          )
+        )
+      )
+      yield* Ref.set(bridge.quietFiber, Option.some(grace))
     })
 
   // ---- frame / lifecycle / channel handlers ----
@@ -510,6 +554,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             if (bridge.translator.settleChild(entry.childSessionId)) {
               yield* Effect.forkDetach(bridge.serve.unsubscribeChild(entry.childSessionId))
             }
+          }
+          if (
+            turnNow.value.awaitingSubagents &&
+            !bridge.translator.hasRunningBackgroundSubagents() &&
+            !bridge.translator.hasForegroundTurn()
+          ) {
+            yield* armSubagentWakeGrace(bridge)
           }
           const text = bridge.translator.formatSubagentsSummary(snapshot)
           if (text === undefined) return
@@ -648,7 +699,36 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return
         }
         if (result.turnComplete) {
+          const active = yield* Ref.get(bridge.turn)
+          if (Option.isSome(active)) {
+            if (bridge.translator.hasRunningBackgroundSubagents()) {
+              active.value.awaitingSubagents = true
+              yield* clearQuiet(bridge)
+              yield* log.debug("[acp] turn completed with background subagent(s) still running — holding prompt open")
+              return
+            }
+            if (bridge.translator.hasUndeliveredBackgroundSubagentResult()) {
+              active.value.awaitingSubagents = true
+              yield* log.debug("[acp] turn completed with undelivered background subagent result — awaiting wake turn")
+              yield* armSubagentWakeGrace(bridge)
+              return
+            }
+          }
           yield* onTurnComplete(bridge)
+          return
+        }
+        const active = yield* Ref.get(bridge.turn)
+        if (Option.isSome(active) && active.value.awaitingSubagents) {
+          if (bridge.translator.hasForegroundTurn()) {
+            active.value.awaitingSubagents = false
+            yield* clearQuiet(bridge)
+            return
+          }
+          if (!bridge.translator.hasRunningBackgroundSubagents()) {
+            yield* armSubagentWakeGrace(bridge)
+            return
+          }
+          yield* clearQuiet(bridge)
           return
         }
         if (result.hasActiveWork) {
@@ -1109,7 +1189,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             emittedContent: false,
             retried: false,
             continuations: 0,
-            continuationPending: false
+            continuationPending: false,
+            awaitingSubagents: false
           }
           yield* Ref.set(bridge.turn, Option.some(state))
           state.initialGuard = yield* Effect.forkScoped(
