@@ -3,13 +3,16 @@
  * Live full-loop probe for the subagent drill-down (PR #9):
  *   1. spawn the bridge → initialize → session/new
  *   2. prompt that forces a real subagent spawn
- *   3. assert the four acceptance points:
+ *   3. assert the acceptance points:
  *      a. a tool_call card with name "subagent" is emitted
  *      b. the card receives tool_call_update with non-empty rawOutput while
  *         it is still in_progress (live child activity → foldChild path)
- *      c. an agent_message_chunk batch summary ("Subagents — N running, …")
- *         arrives (session/subagents RPC path)
- *      d. the turn ends cleanly (stopReason end_turn)
+ *      c. no Agent async-launch ACK leaks onto the subagent card
+ *      d. settle update preserves rawOutput transcript
+ *      e. an agent_message_chunk batch summary ("Subagents — N running, …")
+ *         arrives, including a done summary ("… N done" with N >= 1)
+ *      f. the wake-Turn assistant response streams after the subagent settles
+ *      g. the turn ends cleanly (stopReason end_turn)
  *
  * Runs against a real daemon (status.json discovery, same as the bridge);
  * NOT part of CI. Usage:
@@ -126,16 +129,18 @@ const describe = (update) => {
 const request = (method, params, timeoutMs = 300_000) => {
   const id = nextId++
   return new Promise((resolve, reject) => {
-    pending.set(id, (msg) =>
-      msg.error ? reject(new Error(`${method}: ${JSON.stringify(msg.error)}`)) : resolve(msg.result)
-    )
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id)
         reject(new Error(`${method} timed out after ${timeoutMs}ms`))
       }
     }, timeoutMs)
+    pending.set(id, (msg) => {
+      clearTimeout(timer)
+      if (msg.error) reject(new Error(`${method}: ${JSON.stringify(msg.error)}`))
+      else resolve(msg.result)
+    })
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
   })
 }
 
@@ -171,19 +176,56 @@ try {
       typeof u.content?.text === "string" &&
       u.content.text.startsWith("Subagents —")
   )
+  const doneSummaries = summaries.filter((u) => /^Subagents — \d+ running, [1-9]\d* done/.test(u.content.text))
+  const launchAckLeaks = cardUpdates.filter((u) => JSON.stringify(u).includes("Async agent launched"))
+  let lastSettleIdx = -1
+  for (let i = updates.length - 1; i >= 0; i--) {
+    const u = updates[i]
+    if (
+      u.sessionUpdate === "tool_call_update" &&
+      cardIds.has(u.toolCallId) &&
+      (u.status === "completed" || u.status === "failed")
+    ) {
+      lastSettleIdx = i
+      break
+    }
+  }
+  const wakeTextAfterSettle =
+    lastSettleIdx >= 0
+      ? updates
+          .slice(lastSettleIdx + 1)
+          .filter(
+            (u) =>
+              u.sessionUpdate === "agent_message_chunk" &&
+              typeof u.content?.text === "string" &&
+              !u.content.text.startsWith("Subagents —")
+          )
+          .map((u) => u.content.text)
+          .join("")
+          .trim()
+      : ""
 
   const check = (ok, label) => console.error(`[probe] ${ok ? "PASS" : "FAIL"}: ${label}`)
   check(cards.length > 0, `subagent card emitted (${cards.length})`)
   check(liveUpdates.length > 0, `live rawOutput while in_progress (${liveUpdates.length} updates)`)
+  check(launchAckLeaks.length === 0, `no async-launch ACK leaked (${launchAckLeaks.length} leaks)`)
   check(settleUpdates.length > 0, `settle update keeps rawOutput transcript (${settleUpdates.length})`)
   check(summaries.length > 0, `batch summary chunk (${summaries.length})`)
+  check(doneSummaries.length > 0, `batch summary reflects settled subagent (${doneSummaries.length})`)
+  check(
+    wakeTextAfterSettle.length > 0,
+    `wake-Turn assistant text streamed after settle (${wakeTextAfterSettle.length} chars)`
+  )
   check(result?.stopReason === "end_turn", `clean turn end (stopReason=${result?.stopReason})`)
 
   const ok =
     cards.length > 0 &&
     liveUpdates.length > 0 &&
+    launchAckLeaks.length === 0 &&
     settleUpdates.length > 0 &&
     summaries.length > 0 &&
+    doneSummaries.length > 0 &&
+    wakeTextAfterSettle.length > 0 &&
     result?.stopReason === "end_turn"
   console.error(`[probe] RESULT: ${ok ? "ALL PASS" : "SOME CHECKS FAILED"}`)
   process.exitCode = ok ? 0 : 1
