@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.5.0 — 2026-12-01
+
+### Features
+- feat(acp): support Windows ACP clients through a WSL bridge (1b6a6ae) — @panudetjt
+- feat(acp): continue a Turn whose model response was cut by a dead provider stream (bc08011) — @panudetjt
+- feat(recovery): auto-recover wedged sessions with orphan pending tool parts (#21) (18a3ee4) — @panudetjt
+
+### Bug Fixes
+- fix(acp): leave other distros' UNC paths and detect WSL via /proc (d9b7309) — @panudetjt
+- fix(acp): map \\wsl.localhost UNC paths too (4ce0fe9) — @panudetjt
+- fix(acp): surface a daemon-initiated Turn's text as a tool card the Client renders while idle (1ac51f2) — @panudetjt
+- fix(translate): defer interleaved thought chunks while assistant text streams (638eedf) — @panudetjt
+- fix(acp): rekey elicitation answers into the daemon's canonical keys (b200380) — @panudetjt
+- fix(session): keep the Client's MCP servers in the session runtime (#26) (0ec03fc) — @panudetjt
+- fix(acp): keep stdin flowing while a Turn is in flight (ad91121) — @panudetjt
+- fix(recovery): heal orphan tool parts and restart the session runtime (502e87a) — @panudetjt
+- fix(session): send resumeSession with the flat workspace fields the daemon reads (a3d49ba) — @panudetjt
+
+### Performance
+- perf(acp): coalesce live subagent-card updates to one per 400ms (6c16202) — @panudetjt
+
+### Chores
+- style: format thought-interleave test (bun fmt) (e351176) — @panudetjt
+
 ## v0.4.3 — 2026-11-23
 
 ### Features
