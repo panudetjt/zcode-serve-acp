@@ -495,25 +495,24 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
    * still ends cleanly. Idempotent while armed so unrelated metadata frames
    * (`usage_update`) do not push out the deadline.
    */
-  const armSubagentWakeGrace = (bridge: BridgeSession): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      const current = yield* Ref.get(bridge.quietFiber)
-      if (Option.isSome(current)) return
-      const grace = yield* Effect.forkDetach(
-        Effect.sleep(subagentWakeGraceMs).pipe(
-          Effect.flatMap(() =>
-            Effect.gen(function* () {
-              yield* Ref.set(bridge.quietFiber, Option.none())
-              if (bridge.translator.hasRunningBackgroundSubagents() || bridge.translator.hasForegroundTurn()) {
-                return
-              }
-              yield* endTurn(bridge, "end_turn")
-            })
-          )
+  const armSubagentWakeGrace = Effect.fnUntraced(function* (bridge: BridgeSession) {
+    const current = yield* Ref.get(bridge.quietFiber)
+    if (Option.isSome(current)) return
+    const grace = yield* Effect.forkDetach(
+      Effect.sleep(subagentWakeGraceMs).pipe(
+        Effect.flatMap(() =>
+          Effect.gen(function* () {
+            yield* Ref.set(bridge.quietFiber, Option.none())
+            if (bridge.translator.hasRunningBackgroundSubagents() || bridge.translator.hasForegroundTurn()) {
+              return
+            }
+            yield* endTurn(bridge, "end_turn")
+          })
         )
       )
-      yield* Ref.set(bridge.quietFiber, Option.some(grace))
-    })
+    )
+    yield* Ref.set(bridge.quietFiber, Option.some(grace))
+  })
 
   // ---- frame / lifecycle / channel handlers ----
 
@@ -709,6 +708,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             }
             if (bridge.translator.hasUndeliveredBackgroundSubagentResult()) {
               active.value.awaitingSubagents = true
+              yield* clearQuiet(bridge)
               yield* log.debug("[acp] turn completed with undelivered background subagent result — awaiting wake turn")
               yield* armSubagentWakeGrace(bridge)
               return

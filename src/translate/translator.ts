@@ -702,7 +702,14 @@ export class FrameTranslator {
     // in the same delta batch as turnHeader state="running").
     let batchStartsTurn = false
     for (const delta of deltas) {
-      const row = readRow(recAt(rec(delta), "row"))
+      const d = rec(delta)
+      if (str(d, "op") === "state.updated") {
+        const phase = str(readPatch(delta)?.control, "phase")
+        if (phase === "running" || phase === "prewarming") {
+          batchStartsTurn = true
+        }
+      }
+      const row = readRow(recAt(d, "row"))
       if (row !== undefined) {
         this.rowKind.set(row.rowId, row.kind)
         if (row.kind === "turnHeader") {
@@ -786,6 +793,7 @@ export class FrameTranslator {
           } else if (phase === "running" || phase === "prewarming") {
             this.turnPhase = "running"
             this.foregroundTurnActive = true
+            this.undeliveredBackgroundSubagentResult = false
           }
         }
 

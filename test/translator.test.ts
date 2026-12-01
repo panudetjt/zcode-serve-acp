@@ -2150,9 +2150,173 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(childUpdate.updates).toHaveLength(1)
       expect(childUpdate.updates[0]!.rawOutput).toEqual({ text: "Resumed output" })
 
-      // settleChild also clears runningSubagentRows & runningBackgroundSubagentWorks
+      // Populate runningBackgroundSubagentWorks (both via workId and via childSessionId fallback)
+      // so we prove settleChild clears BOTH runningSubagentRows AND runningBackgroundSubagentWorks.
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "agent_r1", kind: "subagent", status: "running", childSessionId: "child_r1" },
+                  { kind: "subagent", status: "running", childSessionId: "child_r1" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(true)
+
+      // settleChild clears runningSubagentRows & runningBackgroundSubagentWorks
       expect(translator.settleChild("child_r1")).toBe(true)
       expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+    })
+
+    it("covers snapshot backgroundWorks, workId preservation across upserts, same-batch turn start, and phase=running wake delivery", () => {
+      const translator = new FrameTranslator(() => {})
+      translator.startTurn()
+
+      // 1. envelope.snapshot.backgroundWorks with workId omitted falls back to childSessionId
+      translator.fold({
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            backgroundWorks: [{ kind: "subagent", status: "running", childSessionId: "child_snap" }]
+          }
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(true)
+
+      // Clear snapshot entry via empty backgroundWorks patch
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "state.updated", patch: { backgroundWorks: [] } }]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+
+      // 2. Subsequent row.upserted omitting workId preserves prevRunningEntry.workId so settle clears it
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 30,
+                kind: "subagent",
+                parentToolCallId: "call_keep",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "child_keep",
+                backgrounded: true,
+                workId: "work_keep"
+              }
+            },
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "work_keep", kind: "subagent", status: "running", childSessionId: "child_keep" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      // Upsert while still running omits workId and backgrounded
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 30,
+                kind: "subagent",
+                parentToolCallId: "call_keep",
+                subagentType: "Explore",
+                status: "running",
+                summaryText: "Still working",
+                childSessionId: "child_keep"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(true)
+
+      // Settling upsert also omits workId: preserved work_keep is removed from runningBackgroundSubagentWorks
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 30,
+                kind: "subagent",
+                parentToolCallId: "call_keep",
+                subagentType: "Explore",
+                status: "success",
+                childSessionId: "child_keep"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // 3. Wake Turn opening via state.updated control.phase="running" (no turnHeader row) clears undelivered flag
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "state.updated", patch: { control: { phase: "running" } } }]
+        }
+      })
+      expect(translator.hasForegroundTurn()).toBe(true)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+
+      // 4. Same-batch turnHeader("running") + backgroundWorks running->resultPending suppresses undelivered flag
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "work_same", kind: "subagent", status: "running", childSessionId: "child_same" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(true)
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 40, kind: "turnHeader", state: "running" } },
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "work_same", kind: "subagent", status: "resultPending", childSessionId: "child_same" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
     })
   })
 })
