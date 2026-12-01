@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.1 — 2026-12-01
+
+### Bug Fixes
+- fix(acp): address PR #33 review findings (wake state, quiet fiber, probe & tests) (b9064cd) — @panudetjt
+- fix(acp): keep prompt open while background subagents run and suppress launch ACK (3c9bcc2) — @panudetjt
+
 ## v0.5.0 — 2026-12-01
 
 ### Features
