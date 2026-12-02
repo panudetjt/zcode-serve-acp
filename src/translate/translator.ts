@@ -30,6 +30,14 @@ import type { SubagentsSnapshot } from "../serve/session.ts"
 /** Cap for the per-child activity text folded into a subagent card — a live tail, not an archive. */
 const CHILD_OUTPUT_CAP = 16_000
 
+/**
+ * Completed non-delivering foreground turns an undelivered-subagent marker may
+ * survive before expiry. Wake turns that deliver another subagent in the queue
+ * do not advance this counter, so sequential multi-subagent chains keep draining
+ * while truly orphaned markers expire instead of holding a wake grace forever.
+ */
+const UNDELIVERED_MARKER_TTL_TURNS = 3
+
 export interface ToolCallContentItem {
   type: "content" | "diff" | "terminal"
   content?: { type: string; text?: string }
@@ -293,6 +301,7 @@ interface ToolInfo {
   title: string
   name?: string
   kind?: string
+  meta?: { backgrounded: boolean; workId?: string }
 }
 
 // DEBUG is read per instance (below), not at module load, so tests can flip
@@ -354,8 +363,22 @@ export class FrameTranslator {
   // namespaces by necessity: the toolCallId once a row/RPC bound one, else the
   // raw workId / childSessionId — the subagent-row path re-keys entries onto
   // the toolCallId when it arrives. (deliveredSubagentTools is toolCallIds only.)
-  private undeliveredSubagentKeys = new Set<string>()
+  // Values store the stalled-turn epoch when armed so orphaned markers expire
+  // after UNDELIVERED_MARKER_TTL_TURNS non-delivering foreground turn completions.
+  private undeliveredSubagentKeys = new Map<string, number>()
   private foregroundTurnActive = false
+  /** Row id of the active foreground turnHeader, used to ignore mid-turn upserts of the same turn. */
+  private activeTurnHeaderRowId?: number
+  /** Count of completed foreground turns with no subagent delivery; reset by startTurn. */
+  private stalledTurnCompletions = 0
+  /** Whether the current foreground turn has already delivered at least one background subagent result. */
+  private deliveredInCurrentTurn = false
+  /**
+   * True while a daemon-initiated wake Turn (opened without userInput when no
+   * foreground turn was active) is open. Persists across split frames until the
+   * turn completes or a user prompt supersedes it.
+   */
+  private wakeTurnOpen = false
 
   constructor(private readonly log: (...parts: unknown[]) => void) {}
 
@@ -379,6 +402,34 @@ export class FrameTranslator {
     this.deliveredSubagentTools.clear()
     this.undeliveredSubagentKeys.clear()
     this.foregroundTurnActive = true
+    this.activeTurnHeaderRowId = undefined
+    this.stalledTurnCompletions = 0
+    this.deliveredInCurrentTurn = false
+    this.wakeTurnOpen = false
+  }
+
+  /**
+   * Record foreground turn completion at most once per active turn, clearing
+   * the wake latch and expiring orphaned undelivered markers when the turn made
+   * no background-subagent delivery.
+   */
+  private completeForegroundTurn(): void {
+    if (!this.foregroundTurnActive) return
+    this.foregroundTurnActive = false
+    this.wakeTurnOpen = false
+    this.activeTurnHeaderRowId = undefined
+    const delivered = this.deliveredInCurrentTurn
+    this.deliveredInCurrentTurn = false
+    if (delivered) return
+    this.stalledTurnCompletions += 1
+    for (const [key, armedAt] of this.undeliveredSubagentKeys) {
+      if (this.stalledTurnCompletions - armedAt >= UNDELIVERED_MARKER_TTL_TURNS) {
+        this.undeliveredSubagentKeys.delete(key)
+        this.log(
+          `[translate] expired undelivered subagent marker ${key} after ${UNDELIVERED_MARKER_TTL_TURNS} completed foreground turns without a delivery`
+        )
+      }
+    }
   }
 
   /** Emit every deferred reasoning suffix as one thought chunk per row, in arrival order. */
@@ -495,7 +546,7 @@ export class FrameTranslator {
           !this.deliveredSubagentTools.has(key) &&
           (deliveredInBatch === undefined || !deliveredInBatch.has(key))
         ) {
-          this.undeliveredSubagentKeys.add(key)
+          this.undeliveredSubagentKeys.set(key, this.stalledTurnCompletions)
         }
       }
     }
@@ -666,7 +717,7 @@ export class FrameTranslator {
       }
     }
     if (settledBackground && !this.deliveredSubagentTools.has(toolCallId)) {
-      this.undeliveredSubagentKeys.add(toolCallId)
+      this.undeliveredSubagentKeys.set(toolCallId, this.stalledTurnCompletions)
     }
     return true
   }
@@ -752,19 +803,42 @@ export class FrameTranslator {
       })
     }
 
-    // Pre-register row kinds from all deltas in this batch, and note whether
-    // this batch opens a foreground Turn (e.g. a background-result wake Turn
-    // that delivers `<task-notification>` via applyBackgroundTaskNotification
-    // in the same delta batch as turnHeader state="running").
+    // Pre-register row kinds across the batch and detect whether a new
+    // foreground turn (and specifically a daemon-initiated wake turn, without
+    // userInput) opens here. Simulating foreground activity across the batch
+    // avoids treating mid-turn upserts of the active turnHeader as a wake turn.
     let batchStartsTurn = false
+    let batchOpensWakeTurn = false
     let sawUserInput = false
+    let simActive = this.foregroundTurnActive
+    let simHeaderRowId = this.activeTurnHeaderRowId
     const deliveredInBatch = new Set<string>()
     for (const delta of deltas) {
       const d = rec(delta)
       if (str(d, "op") === "state.updated") {
-        const phase = str(readPatch(delta)?.control, "phase")
-        if (phase === "running" || phase === "prewarming") {
+        const control = readPatch(delta)?.control
+        const phase = str(control, "phase")
+        const stopState = str(control, "stopState")
+        const sessionEnded = bool(control, "sessionEnded")
+        const activeWorks = control?.["activeWorks"]
+        const activeCount = Array.isArray(activeWorks) ? activeWorks.length : undefined
+        if (activeCount !== undefined && activeCount > 0) {
+          simActive = true
+        }
+        if (
+          (control !== undefined && control["lastError"] !== undefined && control["lastError"] !== null) ||
+          phase === "completedSuccess" ||
+          phase === "completedInterrupted" ||
+          phase === "error" ||
+          stopState === "stopping" ||
+          (sessionEnded === true && (activeCount ?? this.activeWorksCount) === 0)
+        ) {
+          simActive = false
+          simHeaderRowId = undefined
+        } else if (phase === "running" || phase === "prewarming") {
           batchStartsTurn = true
+          if (!simActive) batchOpensWakeTurn = true
+          simActive = true
         }
       }
       const row = readRow(recAt(d, "row"))
@@ -772,13 +846,33 @@ export class FrameTranslator {
         this.rowKind.set(row.rowId, row.kind)
         if (row.kind === "turnHeader") {
           const state = (str(row.raw, "state") ?? "").toLowerCase()
-          if (state.includes("running") || state.includes("start")) {
+          if (
+            state.includes("fail") ||
+            state.includes("error") ||
+            state.includes("interrupt") ||
+            state.includes("cancel") ||
+            state.includes("complete") ||
+            state.includes("success") ||
+            state.includes("done")
+          ) {
+            simActive = false
+            simHeaderRowId = undefined
+          } else if (state.includes("running") || state.includes("start")) {
             batchStartsTurn = true
+            if (!simActive || (simHeaderRowId !== undefined && row.rowId !== simHeaderRowId)) {
+              batchOpensWakeTurn = true
+            }
+            simActive = true
+            simHeaderRowId = row.rowId
           }
         }
         if (row.kind === "userInput") sawUserInput = true
       }
     }
+    if (sawUserInput) {
+      this.wakeTurnOpen = false
+    }
+    const wakeDeliveryBatch = batchOpensWakeTurn && !sawUserInput
 
     for (const delta of deltas) {
       const op = str(rec(delta), "op")
@@ -786,7 +880,7 @@ export class FrameTranslator {
       if (op === "state.updated") {
         const patch = readPatch(delta)
         if (patch === undefined) continue
-        this.updateBackgroundWorks(patch.backgroundWorks, batchStartsTurn, deliveredInBatch)
+        this.updateBackgroundWorks(patch.backgroundWorks, wakeDeliveryBatch, deliveredInBatch)
         const control = patch.control
 
         const lastError =
@@ -801,7 +895,7 @@ export class FrameTranslator {
           this.turnPhase = undefined
           this.activeWorksCount = 0
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
           errorMessage = str(lastError, "message") ?? `Daemon error: ${str(lastError, "code") ?? "?"}`
         }
 
@@ -831,7 +925,7 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
           } else if (phase === "completedInterrupted") {
             this.assistantStreamRowId = undefined
             this.flushPendingThought(updates)
@@ -841,7 +935,7 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
           } else if (phase === "error") {
             this.assistantStreamRowId = undefined
             this.flushPendingThought(updates)
@@ -851,14 +945,18 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
             errorMessage =
               (control !== undefined ? str(recAt(control, "lastError"), "message") : undefined) ??
               "Turn execution failed in daemon"
           } else if (phase === "running" || phase === "prewarming") {
             supersedeTerminalFlags()
+            const wasActive = this.foregroundTurnActive
             this.turnPhase = "running"
             this.foregroundTurnActive = true
+            if (!sawUserInput && !wasActive) {
+              this.wakeTurnOpen = true
+            }
           }
         }
 
@@ -869,7 +967,7 @@ export class FrameTranslator {
           this.turnPhase = undefined
           this.turnHeaderState = undefined
           this.activeWorksCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         }
 
         if (patch.usage !== undefined) {
@@ -918,7 +1016,8 @@ export class FrameTranslator {
                   kind: toolInfo.kind,
                   status: "in_progress",
                   rawOutput: { text: accumulated },
-                  content: [{ type: "content", content: { type: "text", text: accumulated } }]
+                  content: [{ type: "content", content: { type: "text", text: accumulated } }],
+                  ...(toolInfo.meta !== undefined ? { _meta: toolInfo.meta } : {})
                 })
               }
             }
@@ -994,7 +1093,7 @@ export class FrameTranslator {
           turnFailed = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
           errorMessage = str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
         } else if (state.includes("interrupt") || state.includes("cancel")) {
           this.assistantStreamRowId = undefined
@@ -1003,18 +1102,24 @@ export class FrameTranslator {
           turnCancelled = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         } else if (state.includes("complete") || state.includes("success") || state.includes("done")) {
           this.assistantStreamRowId = undefined
           this.flushPendingThought(updates)
           turnComplete = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         } else if (state.includes("running") || state.includes("start")) {
           supersedeTerminalFlags()
+          const wasActive = this.foregroundTurnActive
+          const prevHeaderId = this.activeTurnHeaderRowId
           this.turnHeaderState = "running"
           this.foregroundTurnActive = true
+          this.activeTurnHeaderRowId = rowId
+          if (!sawUserInput && (!wasActive || (prevHeaderId !== undefined && rowId !== prevHeaderId))) {
+            this.wakeTurnOpen = true
+          }
         }
         continue
       }
@@ -1125,9 +1230,13 @@ export class FrameTranslator {
           if (key === undefined || key === "") continue
           this.workToTool.set(key, toolCallId)
           // Re-key a pending undelivered marker onto the now-known toolCallId so
-          // delivery matching (deliveredSubagentTools) can see it.
-          if (this.undeliveredSubagentKeys.delete(key) && !this.deliveredSubagentTools.has(toolCallId)) {
-            this.undeliveredSubagentKeys.add(toolCallId)
+          // delivery matching can see it, preserving its original armed epoch.
+          const armedAt = this.undeliveredSubagentKeys.get(key)
+          if (armedAt !== undefined) {
+            this.undeliveredSubagentKeys.delete(key)
+            if (!this.deliveredSubagentTools.has(toolCallId)) {
+              this.undeliveredSubagentKeys.set(toolCallId, armedAt)
+            }
           }
         }
 
@@ -1153,8 +1262,12 @@ export class FrameTranslator {
           const settledWorkId = workId ?? prevRunningEntry?.workId
           if (settledWorkId !== undefined) this.runningBackgroundSubagentWorks.delete(settledWorkId)
           if (backgrounded && prevRunningEntry !== undefined) {
-            if (!this.deliveredSubagentTools.has(toolCallId) && !deliveredInBatch.has(toolCallId) && !batchStartsTurn) {
-              this.undeliveredSubagentKeys.add(toolCallId)
+            if (
+              !this.deliveredSubagentTools.has(toolCallId) &&
+              !deliveredInBatch.has(toolCallId) &&
+              !wakeDeliveryBatch
+            ) {
+              this.undeliveredSubagentKeys.set(toolCallId, this.stalledTurnCompletions)
             } else {
               this.undeliveredSubagentKeys.delete(toolCallId)
             }
@@ -1207,7 +1320,13 @@ export class FrameTranslator {
             : {}
 
         if (existing === undefined) {
-          this.rowTool.set(rowId, { toolCallId, title, name: "subagent", kind: "other" })
+          this.rowTool.set(rowId, {
+            toolCallId,
+            title,
+            name: "subagent",
+            kind: "other",
+            ...(meta !== undefined ? { meta } : {})
+          })
           updates.push({
             sessionUpdate: "tool_call",
             toolCallId,
@@ -1220,6 +1339,7 @@ export class FrameTranslator {
             ...(meta !== undefined ? { _meta: meta } : {})
           })
         } else {
+          if (meta !== undefined) existing.meta = meta
           updates.push({
             sessionUpdate: "tool_call_update",
             toolCallId: existing.toolCallId,
@@ -1361,12 +1481,12 @@ export class FrameTranslator {
             this.undeliveredSubagentKeys.has(resolvedToolCallId) ||
             this.backgroundedSubagentKeys.has(resolvedToolCallId))
         if (resolvedToolCallId !== undefined && isTrackedBackgroundSubagent) {
-          if (batchStartsTurn) {
-            // Wake Turn's applyBackgroundTaskNotification delivered this
-            // subagent's result; record it so the upcoming SubagentStopped row
-            // does not think another wake Turn is still pending, while leaving
-            // any OTHER finished subagents queued in undeliveredSubagentTools.
+          if (this.wakeTurnOpen || wakeDeliveryBatch) {
+            // Wake turn delivery: mark this subagent delivered so its
+            // SubagentStopped row does not re-arm it, while keeping any other
+            // queued subagents in undeliveredSubagentKeys.
             deliveredInBatch.add(resolvedToolCallId)
+            this.deliveredInCurrentTurn = true
             this.deliveredSubagentTools.add(resolvedToolCallId)
             this.undeliveredSubagentKeys.delete(resolvedToolCallId)
           }
@@ -1382,7 +1502,7 @@ export class FrameTranslator {
         if (toolInfo === undefined) {
           const toolCallId =
             tool.toolCallId ?? (rowId >= 0 ? `tool_${rowId}` : `tool_${crypto.randomUUID().slice(0, 8)}`)
-          toolInfo = { toolCallId, title, name, kind: kindCls }
+          toolInfo = { toolCallId, title, name, kind: kindCls, ...(meta !== undefined ? { meta } : {}) }
           this.rowTool.set(rowId, toolInfo)
           updates.push({
             sessionUpdate: "tool_call",
@@ -1400,6 +1520,7 @@ export class FrameTranslator {
         } else {
           if (title) toolInfo.title = title
           if (name) toolInfo.name = name
+          if (meta !== undefined) toolInfo.meta = meta
           updates.push({
             sessionUpdate: "tool_call_update",
             toolCallId: toolInfo.toolCallId,
@@ -1428,7 +1549,7 @@ export class FrameTranslator {
       // A fresh user-prompt Turn opened without per-tool
       // applyBackgroundTaskNotification rows: anything still queued undelivered
       // is stale (the bridge's own startTurn clears; foreign prompts clear
-      // here). A wake Turn without upserts must NOT clear — its markers are
+      // here). A wake Turn without upserts must not clear — its markers are
       // what keep the prompt open for the subagent still owed a delivery.
       this.undeliveredSubagentKeys.clear()
     }
