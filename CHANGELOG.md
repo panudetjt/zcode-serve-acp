@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.2 — 2026-12-02
+
+### Bug Fixes
+- fix(acp): gate stale-marker clear on user prompts and defer new subagent cards (70b21b2) — @panudetjt
+- fix(acp): prevent subagent word splits, summary collapse, and premature wake cutoff (e1bc26f) — @panudetjt
+
+### Tests
+- test(acp): strengthen deferred-flush and wake-hold regression gates (81dc13f) — @panudetjt
+
 ## v0.5.1 — 2026-12-01
 
 ### Bug Fixes
