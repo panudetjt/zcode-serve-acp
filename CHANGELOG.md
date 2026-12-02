@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.3 — 2026-12-02
+
+### Bug Fixes
+- fix(acp): harden wake latch, stalled-turn TTL, deferral predicate, and TestClock lifecycle (e1ed4b0) — @panudetjt
+- fix(acp): defer background Agent launch cards mid-stream; TestClock for timing tests (#35, #38) (4814971) — @panudetjt
+- fix(translate): latch wake delivery across split frames, TTL on undelivered markers (#36, #37) (bfa5a62) — @panudetjt
+
+### Chores
+- chore(release): publish GitHub releases immediately instead of drafts (6d1bd78) — @panudetjt
+
 ## v0.5.2 — 2026-12-02
 
 ### Bug Fixes
