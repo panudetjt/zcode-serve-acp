@@ -46,7 +46,7 @@ import {
   mapPermissionOptions,
   readPermissionServerRequest
 } from "./interactions.ts"
-import { FrameTranslator, type PendingInteraction, type TurnUsage } from "../translate/translator.ts"
+import { FrameTranslator, type AcpUpdate, type PendingInteraction, type TurnUsage } from "../translate/translator.ts"
 import { SubagentCardThrottle } from "./card-throttle.ts"
 
 interface BridgeSession {
@@ -55,6 +55,15 @@ interface BridgeSession {
   readonly translator: FrameTranslator
   /** Coalesces live subagent-card in-progress updates (full-state — dropping intermediates is safe). */
   readonly cardThrottle: SubagentCardThrottle
+  /**
+   * Latest subagent-card updates (new cards and full-state updates) deferred
+   * while an assistant text row is actively streaming — emitting a tool_call /
+   * tool_call_update mid-sentence closes the Client's assistant segment and
+   * splits words across blocks.
+   */
+  readonly pendingChildUpdates: Map<string, AcpUpdate>
+  /** Batch summary deferred while an assistant text row is actively streaming. */
+  pendingSummaryText?: string
   models: AvailableModel[]
   skills: DiscoveredSkill[]
   slashCommands?: Array<{ name: string; description?: string }>
@@ -229,12 +238,46 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* Ref.set(bridge.foreignTurn, false)
     })
 
+  const flushDeferredAssistantStream = (bridge: BridgeSession): Effect.Effect<void, PlatformError> =>
+    Effect.gen(function* () {
+      if (bridge.translator.isAssistantStreaming()) return
+      if (bridge.pendingChildUpdates.size > 0) {
+        const queued = Array.from(bridge.pendingChildUpdates.values())
+        bridge.pendingChildUpdates.clear()
+        const at = yield* Clock.currentTimeMillis
+        for (const update of queued) {
+          if (!bridge.cardThrottle.shouldEmit(update, at)) {
+            yield* log.debug(`[child-frame] coalesced deferred ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
+            continue
+          }
+          yield* log.debug(`[child-frame] emit deferred ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
+          yield* emitNotification("session/update", { sessionId: bridge.id, update })
+        }
+      }
+      if (bridge.pendingSummaryText !== undefined) {
+        const text = bridge.pendingSummaryText
+        bridge.pendingSummaryText = undefined
+        if (Option.isSome(yield* Ref.get(bridge.turn))) {
+          yield* emitNotification("session/update", {
+            sessionId: bridge.id,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }
+          })
+        }
+      }
+    })
+
+  const flushDeferredSafe = (bridge: BridgeSession, phase: string): Effect.Effect<void> =>
+    tolerate(flushDeferredAssistantStream(bridge), (cause) =>
+      log.debug(`[acp] flush deferred updates on ${phase} failed: ${renderError(cause)}`)
+    )
+
   const endTurn = (bridge: BridgeSession, stopReason: string): Effect.Effect<void> =>
     Effect.gen(function* () {
       const taken = yield* takeTurn(bridge)
       if (Option.isNone(taken)) return
       const state = taken.value
       yield* stopFibers(state, bridge)
+      yield* flushDeferredSafe(bridge, "endTurn")
       yield* log.debug(`[acp] turn end (${stopReason}) — translator unknowns: ${bridge.translator.debugSummary()}`)
       Deferred.doneUnsafe(state.deferred, Effect.succeed(stopReason))
     })
@@ -245,6 +288,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       if (Option.isNone(taken)) return
       const state = taken.value
       yield* stopFibers(state, bridge)
+      bridge.pendingSummaryText = undefined
+      yield* flushDeferredSafe(bridge, "failTurn")
       yield* log.debug(`[acp] failTurn: ${message}`)
       Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method: "session/prompt", message })))
     })
@@ -304,8 +349,35 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
    * the channel pump; the pending quiet window is disarmed first, or it would
    * end the Turn during the send→first-frame gap.
    */
+  const holdIfSubagentsOrWakeActive = (bridge: BridgeSession): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      const active = yield* Ref.get(bridge.turn)
+      if (Option.isNone(active)) return false
+      if (bridge.translator.hasForegroundTurn()) {
+        active.value.awaitingSubagents = false
+        yield* clearQuiet(bridge)
+        yield* log.debug("[acp] foreground wake turn already active — keeping prompt open")
+        return true
+      }
+      if (bridge.translator.hasRunningBackgroundSubagents()) {
+        active.value.awaitingSubagents = true
+        yield* clearQuiet(bridge)
+        yield* log.debug("[acp] turn completed with background subagent(s) still running — holding prompt open")
+        return true
+      }
+      if (bridge.translator.hasUndeliveredBackgroundSubagentResult()) {
+        active.value.awaitingSubagents = true
+        yield* clearQuiet(bridge)
+        yield* log.debug("[acp] turn completed with undelivered background subagent result — awaiting wake turn")
+        yield* armSubagentWakeGrace(bridge)
+        return true
+      }
+      return false
+    })
+
   const onTurnComplete = (bridge: BridgeSession): Effect.Effect<void> =>
     Effect.gen(function* () {
+      if (yield* holdIfSubagentsOrWakeActive(bridge)) return
       const probe = deps.deadStreamProbe
       const active = yield* Ref.get(bridge.turn)
       if (
@@ -320,6 +392,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       const daemonSessionId = yield* bridge.serve.getDaemonSessionId
       if (daemonSessionId === undefined) return yield* endTurn(bridge, "end_turn")
       const probed = yield* Effect.exit(probe.probeTurn(daemonSessionId))
+      // A wake Turn or subagent frame may arrive while probeTurn awaits SQLite.
+      if (yield* holdIfSubagentsOrWakeActive(bridge)) return
       if (Exit.isFailure(probed)) {
         yield* log.debug(`[dead-stream] probe failed — ending turn: ${renderError(Cause.squash(probed.cause))}`)
         return yield* endTurn(bridge, "end_turn")
@@ -337,6 +411,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const autoContinueTurn = (bridge: BridgeSession, state: TurnState, cut: DeadStreamCut): Effect.Effect<void> =>
     Effect.gen(function* () {
       bridge.handledInteractions.clear()
+      bridge.pendingChildUpdates.clear()
+      bridge.pendingSummaryText = undefined
       bridge.translator.startTurn()
       state.sawUpdate = false
       state.awaitingSubagents = false
@@ -449,6 +525,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         return yield* failTurn(bridge, failure)
       }
       bridge.handledInteractions.clear()
+      bridge.pendingChildUpdates.clear()
+      bridge.pendingSummaryText = undefined
       bridge.translator.startTurn()
       state.sawUpdate = false
       state.awaitingSubagents = false
@@ -482,7 +560,20 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     Effect.gen(function* () {
       yield* clearQuiet(bridge)
       const quiet = yield* Effect.forkDetach(
-        Effect.sleep("5 seconds").pipe(Effect.flatMap(() => endTurn(bridge, "assistant settled + quiet")))
+        Effect.sleep("5 seconds").pipe(
+          Effect.flatMap(() =>
+            Effect.gen(function* () {
+              if (
+                bridge.translator.hasForegroundTurn() ||
+                bridge.translator.hasRunningBackgroundSubagents() ||
+                bridge.translator.hasUndeliveredBackgroundSubagentResult()
+              ) {
+                return
+              }
+              yield* endTurn(bridge, "assistant settled + quiet")
+            })
+          )
+        )
       )
       yield* Ref.set(bridge.quietFiber, Option.some(quiet))
     })
@@ -563,6 +654,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
           const text = bridge.translator.formatSubagentsSummary(snapshot)
           if (text === undefined) return
+          if (bridge.translator.isAssistantStreaming()) {
+            bridge.pendingSummaryText = text
+            return
+          }
+          bridge.pendingSummaryText = undefined
           yield* emitNotification("session/update", {
             sessionId: bridge.id,
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }
@@ -632,7 +728,17 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
         }
         const at = yield* Clock.currentTimeMillis
+        const deferSubagentUpdates = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
         for (const update of emitUpdates) {
+          if (
+            deferSubagentUpdates &&
+            update.name === "subagent" &&
+            (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
+            update.toolCallId !== undefined
+          ) {
+            bridge.pendingChildUpdates.set(update.toolCallId, update)
+            continue
+          }
           if (!bridge.cardThrottle.shouldEmit(update, at)) {
             yield* log.debug(`[frame] coalesced ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
             continue
@@ -642,6 +748,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           if (Option.isSome(turnNow) && CONTENT_UPDATES.has(update.sessionUpdate)) {
             turnNow.value.emittedContent = true
           }
+        }
+        if (!bridge.translator.isAssistantStreaming()) {
+          yield* flushDeferredAssistantStream(bridge)
         }
         // Live subagent drill-down: rows surfaced child sessions — subscribe
         // their conversations and refresh the batch overview; settled children
@@ -698,22 +807,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return
         }
         if (result.turnComplete) {
-          const active = yield* Ref.get(bridge.turn)
-          if (Option.isSome(active)) {
-            if (bridge.translator.hasRunningBackgroundSubagents()) {
-              active.value.awaitingSubagents = true
-              yield* clearQuiet(bridge)
-              yield* log.debug("[acp] turn completed with background subagent(s) still running — holding prompt open")
-              return
-            }
-            if (bridge.translator.hasUndeliveredBackgroundSubagentResult()) {
-              active.value.awaitingSubagents = true
-              yield* clearQuiet(bridge)
-              yield* log.debug("[acp] turn completed with undelivered background subagent result — awaiting wake turn")
-              yield* armSubagentWakeGrace(bridge)
-              return
-            }
-          }
+          if (yield* holdIfSubagentsOrWakeActive(bridge)) return
           yield* onTurnComplete(bridge)
           return
         }
@@ -736,6 +830,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return
         }
         if (result.assistantSettled) {
+          if (
+            bridge.translator.hasRunningBackgroundSubagents() ||
+            bridge.translator.hasUndeliveredBackgroundSubagentResult()
+          ) {
+            yield* clearQuiet(bridge)
+            return
+          }
           yield* armQuietWindow(bridge)
           return
         }
@@ -760,6 +861,15 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         const turnNow = yield* Ref.get(bridge.turn)
         if (Option.isSome(turnNow)) {
           turnNow.value.sawUpdate = true
+          if (bridge.translator.isAssistantStreaming()) {
+            for (const update of result.updates) {
+              if (update.toolCallId !== undefined) {
+                bridge.pendingChildUpdates.set(update.toolCallId, update)
+              }
+            }
+            yield* clearQuiet(bridge)
+            return
+          }
         }
         let emitted = 0
         const at = yield* Clock.currentTimeMillis
@@ -948,6 +1058,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         // Effect and drop the line. Same gate and stderr sink.
         translator: new FrameTranslator((...parts) => log.debugSync(...parts)),
         cardThrottle: new SubagentCardThrottle(),
+        pendingChildUpdates: new Map(),
         models: [],
         skills: [],
         handledInteractions: new Set<string>(),
@@ -1173,6 +1284,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             yield* recoverSession(bridge, "pre-flight")
           }
           bridge.handledInteractions.clear()
+          bridge.pendingChildUpdates.clear()
+          bridge.pendingSummaryText = undefined
           bridge.translator.startTurn()
           // Whatever a foreign Turn left buffered is stale — our prompt owns
           // the stream from here (a foreign Turn that was still ending when

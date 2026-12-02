@@ -1399,7 +1399,7 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
         "▸ general: Write tests (waiting)",
         "✓ general: Old task",
         "✗ general: Bad task"
-      ].join("\n")
+      ].join("  \n")
     )
   })
 
@@ -1969,7 +1969,9 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.hasRunningBackgroundSubagents()).toBe(false)
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
 
-      // Wake turn starts → clears undelivered flag and marks foreground turn running
+      // Wake turn starts → marks foreground turn running; the undelivered
+      // marker survives (a wake without upserts must not clear what is still
+      // owed — delivery clears it via the toolCall upsert instead)
       translator.fold({
         payload: {
           kind: "deltas",
@@ -1977,7 +1979,7 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
         }
       })
       expect(translator.hasForegroundTurn()).toBe(true)
-      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
     })
 
     it("clears undelivered flag when wake Turn delivers applyBackgroundTaskNotification before SubagentStopped", () => {
@@ -2272,7 +2274,9 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.hasRunningBackgroundSubagents()).toBe(false)
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
 
-      // 3. Wake Turn opening via state.updated control.phase="running" (no turnHeader row) clears undelivered flag
+      // 3. Wake Turn opening via state.updated control.phase="running" (no turnHeader row, no upserts)
+      //    keeps the marker — it holds the prompt open for the delivery still owed (bridge prompts
+      //    reset translator state via startTurn instead; a wake without upserts must not clear)
       translator.fold({
         payload: {
           kind: "deltas",
@@ -2280,9 +2284,24 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
         }
       })
       expect(translator.hasForegroundTurn()).toBe(true)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // 4. Wake delivery (toolCall upsert in the opening batch) clears only the delivered marker
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 41, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.upserted",
+              row: { rowId: 31, kind: "toolCall", toolCallId: "call_keep", toolName: "Agent", status: "completed" }
+            }
+          ]
+        }
+      })
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
 
-      // 4. Same-batch turnHeader("running") + backgroundWorks running->resultPending suppresses undelivered flag
+      // 5. Same-batch turnHeader("running") + backgroundWorks running->resultPending adds no new marker
       translator.fold({
         payload: {
           kind: "deltas",
@@ -2316,6 +2335,354 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
         }
       })
       expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+    })
+
+    it("keeps turnComplete false when Turn-end and Wake-Turn-start arrive in the same frame batch", () => {
+      const translator = new FrameTranslator(() => {})
+      // Wake 1 streams assistant text + deferred thought
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "state.updated", patch: { control: { phase: "running" } } },
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            { op: "row.appended", row: { rowId: 2, kind: "assistantText", text: "กำลังรอ Spec", state: "streaming" } },
+            { op: "row.appended", row: { rowId: 3, kind: "reasoning", text: "deferred thought", state: "streaming" } }
+          ]
+        }
+      })
+      expect(translator.isAssistantStreaming()).toBe(true)
+
+      // In the same batch: Wake 1 completes AND Wake 2 starts (ZCode fast wake transition)
+      const res = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } },
+            { op: "state.updated", patch: { control: { phase: "completedSuccess" } } },
+            { op: "state.updated", patch: { control: { phase: "running" } } },
+            { op: "row.appended", row: { rowId: 4, kind: "turnHeader", state: "running" } }
+          ]
+        }
+      })
+
+      expect(res.turnComplete).toBe(false)
+      expect(res.turnFailed).toBe(false)
+      expect(res.turnCancelled).toBe(false)
+      expect(translator.hasForegroundTurn()).toBe(true)
+      expect(translator.isAssistantStreaming()).toBe(false)
+      expect(
+        res.updates.some(
+          (u) =>
+            u.sessionUpdate === "agent_thought_chunk" &&
+            !Array.isArray(u.content) &&
+            u.content?.text === "deferred thought"
+        )
+      ).toBe(true)
+    })
+
+    it("tracks undelivered results per background subagent across consecutive wakes", () => {
+      const translator = new FrameTranslator(() => {})
+      // Parent spawns two background subagents: call_traj & call_spec
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 2,
+                kind: "toolCall",
+                toolCallId: "call_traj",
+                name: "Agent",
+                status: "running"
+              }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_traj",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "ch_traj",
+                backgrounded: true,
+                workId: "w_traj"
+              }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 4,
+                kind: "toolCall",
+                toolCallId: "call_spec",
+                name: "Agent",
+                status: "running"
+              }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 5,
+                kind: "subagent",
+                parentToolCallId: "call_spec",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "ch_spec",
+                backgrounded: true,
+                workId: "w_spec"
+              }
+            }
+          ]
+        }
+      })
+
+      // Both subagents finish via row.upserted before their wake Turns run
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_traj",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "ch_traj",
+                backgrounded: true,
+                workId: "w_traj"
+              }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 5,
+                kind: "subagent",
+                parentToolCallId: "call_spec",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "ch_spec",
+                backgrounded: true,
+                workId: "w_spec"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // Wake 2 starts delivering ONLY call_traj via applyBackgroundTaskNotification toolCall upsert
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 2,
+                kind: "toolCall",
+                toolCallId: "call_traj",
+                name: "Agent",
+                status: "completed"
+              }
+            }
+          ]
+        }
+      })
+      // call_spec is still undelivered!
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // Wake 3 delivers call_spec
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 11, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 4,
+                kind: "toolCall",
+                toolCallId: "call_spec",
+                name: "Agent",
+                status: "completed"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+    })
+
+    it("keeps the other subagent's undelivered marker when a wake Turn opens without any toolCall upserts", () => {
+      const translator = new FrameTranslator(() => {})
+      // Two background subagents finish before their wake Turns
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: { rowId: 2, kind: "toolCall", toolCallId: "call_traj", name: "Agent", status: "running" }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_traj",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "ch_traj",
+                backgrounded: true,
+                workId: "w_traj"
+              }
+            },
+            {
+              op: "row.appended",
+              row: { rowId: 4, kind: "toolCall", toolCallId: "call_spec", name: "Agent", status: "running" }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 5,
+                kind: "subagent",
+                parentToolCallId: "call_spec",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "ch_spec",
+                backgrounded: true,
+                workId: "w_spec"
+              }
+            }
+          ]
+        }
+      })
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_traj",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "ch_traj",
+                backgrounded: true,
+                workId: "w_traj"
+              }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 5,
+                kind: "subagent",
+                parentToolCallId: "call_spec",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "ch_spec",
+                backgrounded: true,
+                workId: "w_spec"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // Wake 2 opens WITHOUT toolCall upserts (the notification delivered as
+      // text only): call_spec's marker must survive — a blanket clear here
+      // would let the prompt close while call_spec's delivery is still owed
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // A later wake delivering call_traj via upsert clears only its own marker
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 11, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.upserted",
+              row: { rowId: 2, kind: "toolCall", toolCallId: "call_traj", name: "Agent", status: "completed" }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+    })
+
+    it("keeps undelivered flag across settleChild; wake Turns keep it, a user prompt clears it", () => {
+      const translator = new FrameTranslator(() => {})
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 2,
+                kind: "subagent",
+                parentToolCallId: "call_c1",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "ch_c1",
+                backgrounded: true,
+                workId: "w_c1"
+              }
+            },
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [{ workId: "w_c1", kind: "subagent", status: "running", childSessionId: "ch_c1" }]
+              }
+            }
+          ]
+        }
+      })
+
+      // Child stream settles before parent SubagentStopped arrives
+      expect(translator.settleChild("ch_c1")).toBe(true)
+      expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // A wake Turn opens without an applyBackgroundTaskNotification row -> the
+      // queue survives: its marker is what holds the prompt open for the
+      // subagent still owed a delivery
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 3, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // A fresh user prompt (userInput row) opens a Turn -> the stale queue clears
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 4, kind: "userInput", text: "next prompt" } },
+            { op: "row.appended", row: { rowId: 5, kind: "turnHeader", state: "running" } }
+          ]
+        }
+      })
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
     })
   })

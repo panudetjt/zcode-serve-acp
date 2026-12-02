@@ -5,6 +5,7 @@ import { AcpServer } from "../src/acp/server.ts"
 import type { McpServer } from "../src/acp/protocol.ts"
 import { ClientRequestError } from "../src/errors.ts"
 import { Log } from "../src/log.ts"
+import type { DeadStreamProbe } from "../src/serve/deadstream.ts"
 import {
   ServeSessionFactory,
   type AvailableModel,
@@ -1577,6 +1578,7 @@ describe("AcpServer Effect handler", () => {
   function makeBackgroundSubagentHarness(opts?: {
     subagentWakeGraceMs?: number
     listSubagents?: () => Effect.Effect<SubagentsSnapshot>
+    deadStreamProbe?: DeadStreamProbe["Service"]
   }) {
     let capturedHandlers: SessionHandlers<unknown> | undefined
     const notifications: Array<{ method: string; params: unknown }> = []
@@ -1623,7 +1625,8 @@ describe("AcpServer Effect handler", () => {
       },
       clientRequest: () => Effect.die("unused"),
       fallbackModels: Effect.succeed(sampleModels),
-      subagentWakeGraceMs: opts?.subagentWakeGraceMs ?? 80
+      subagentWakeGraceMs: opts?.subagentWakeGraceMs ?? 80,
+      ...(opts?.deadStreamProbe !== undefined ? { deadStreamProbe: opts.deadStreamProbe } : {})
     })
     const requireHandlers = (): SessionHandlers<unknown> => {
       if (capturedHandlers === undefined) throw new Error("session handlers not captured")
@@ -1635,7 +1638,16 @@ describe("AcpServer Effect handler", () => {
       Effect.runPromise(requireHandlers().onChildFrame(childId, { payload: { kind: "deltas", deltas } }))
     const sessionUpdates = (): AcpUpdate[] =>
       notifications.filter((n) => n.method === "session/update").map((n) => (n.params as { update: AcpUpdate }).update)
-    return { testServer, notifications, subscribed, unsubscribed, sendFrame, sendChildFrame, sessionUpdates }
+    return {
+      testServer,
+      notifications,
+      subscribed,
+      unsubscribed,
+      sendFrame,
+      sendChildFrame,
+      sessionUpdates,
+      requireHandlers
+    }
   }
 
   test("background subagents: keeps session/prompt open through child streaming and wake Turn(s) without leaking launch ACK", async () => {
@@ -2221,5 +2233,556 @@ describe("AcpServer Effect handler", () => {
     // after 1.5s and arms wake grace (60ms), resolving the prompt cleanly.
     expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
     expect(unsubscribed).toEqual(["ch_sum_end"])
+  })
+
+  test("defers child updates, subagent updates, and summaries while assistant text streams to avoid mid-word splits", async () => {
+    let summaryCalls = 0
+    const { testServer, sendFrame, sendChildFrame, sessionUpdates } = makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60,
+      listSubagents: () => {
+        summaryCalls += 1
+        return Effect.succeed({
+          revision: summaryCalls,
+          running: [
+            {
+              childSessionId: "ch_defer",
+              toolCallId: "call_defer",
+              subagentType: "Explore",
+              title: "Standards axis review",
+              status: "running"
+            }
+          ],
+          ended: {
+            total: 1,
+            items: [
+              {
+                childSessionId: "ch_done",
+                toolCallId: "call_done",
+                subagentType: "Explore",
+                title: "Spec axis review",
+                status: "success"
+              }
+            ]
+          }
+        })
+      }
+    })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-defer" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-defer", prompt: [{ type: "text", text: "review" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Spawn a background subagent (subscribes ch_defer + arms 1.5s armSubagentsSummary)
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_defer", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_defer",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_defer",
+          backgrounded: true,
+          workId: "w_defer"
+        }
+      },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+
+    // Wake Turn starts streaming Thai/mixed text splitting inside "ใน"
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 11, kind: "assistantText", text: "Standards axis เสร็จแล้วครับ error path ใ", state: "streaming" }
+      }
+    ])
+
+    // Child updates + parent subagent update while assistant streams MUST be deferred
+    await sendChildFrame("ch_defer", [
+      {
+        op: "row.appended",
+        row: { rowId: 100, kind: "toolCall", toolCallId: "inner_1", name: "Read", status: "running" }
+      }
+    ])
+    await new Promise((r) => setTimeout(r, 450))
+    // Second child update >400ms later coalesces with the first in pendingChildUpdates
+    await sendChildFrame("ch_defer", [
+      {
+        op: "row.appended",
+        row: { rowId: 101, kind: "toolCall", toolCallId: "inner_2", name: "Grep", status: "running" }
+      }
+    ])
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_defer",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_defer",
+          backgrounded: true,
+          workId: "w_defer"
+        }
+      }
+    ])
+
+    // Wait past the 1.5s armSubagentsSummary timer while assistant is STILL streaming
+    await new Promise((r) => setTimeout(r, 1200))
+    expect(summaryCalls).toBeGreaterThanOrEqual(1)
+
+    // Remaining half of the split Thai word arrives
+    await sendFrame([{ op: "row.delta", rowId: 11, path: "text", append: "น server.ts" }])
+
+    const textOf = (u: AcpUpdate): string =>
+      u.content !== undefined && !Array.isArray(u.content) ? (u.content.text ?? "") : ""
+    const whileStreaming = sessionUpdates()
+    const firstChunkIdx = whileStreaming.findIndex(
+      (u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).includes("error path ใ")
+    )
+    const secondChunkIdx = whileStreaming.findIndex(
+      (u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).includes("น server.ts")
+    )
+    expect(firstChunkIdx).toBeGreaterThanOrEqual(0)
+    expect(secondChunkIdx).toBeGreaterThan(firstChunkIdx)
+    const between = whileStreaming.slice(firstChunkIdx + 1, secondChunkIdx)
+    expect(
+      between.every((u) => u.sessionUpdate === "agent_message_chunk" && !textOf(u).startsWith("Subagents —"))
+    ).toBe(true)
+    // Nothing but assistant text may reach the client while the answer streams —
+    // the deferred subagent cards must not have leaked out early either.
+    expect(whileStreaming.slice(0, secondChunkIdx + 1).some((u) => u.sessionUpdate === "tool_call_update")).toBe(false)
+
+    // Assistant settles while background subagent is still running -> deferred updates & summary flush now
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 11,
+          kind: "assistantText",
+          text: "Standards axis เสร็จแล้วครับ error path ใน server.ts",
+          state: "complete"
+        }
+      }
+    ])
+
+    const afterSettle = sessionUpdates().slice(secondChunkIdx + 1)
+    expect(afterSettle.some((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "call_defer")).toBe(true)
+    const summaryChunk = afterSettle.find(
+      (u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).startsWith("Subagents —")
+    )
+    expect(summaryChunk !== undefined ? textOf(summaryChunk) : "").toContain("  \n")
+
+    // Second brief assistant step settles <400ms after the prior flush -> its
+    // deferred child-card update flushes on settle (a first emission of the
+    // card passes the throttle; only same-card bursts coalesce)
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 12, kind: "assistantText", text: "ต่อครับ", state: "streaming" } }
+    ])
+    await sendChildFrame("ch_defer", [
+      {
+        op: "row.appended",
+        row: { rowId: 102, kind: "toolCall", toolCallId: "inner_3", name: "Bash", status: "running" }
+      }
+    ])
+    await sendFrame([
+      { op: "row.upserted", row: { rowId: 12, kind: "assistantText", text: "ต่อครับ", state: "complete" } }
+    ])
+
+    // Subagent completes without an active turnHeader yet -> assistantSettled does NOT arm quiet window
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_defer",
+          subagentType: "Explore",
+          status: "completed",
+          childSessionId: "ch_defer",
+          backgrounded: true,
+          workId: "w_defer"
+        }
+      },
+      {
+        op: "row.upserted",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_defer", name: "Agent", status: "completed" }
+      },
+      { op: "row.upserted", row: { rowId: 10, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
+    ])
+    // The child frames' activity accumulated across the defer window rides the
+    // card update — nothing the child streamed while the answer was streaming
+    // was lost (child frames surface as the parent card's full-state update).
+    const cardWithChildOutput = sessionUpdates().find(
+      (u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "call_defer" && u.rawOutput !== undefined
+    )
+    expect(cardWithChildOutput).toBeDefined()
+    const cardText = JSON.stringify(cardWithChildOutput?.rawOutput)
+    expect(cardText).toContain("⏺ Read")
+    expect(cardText).toContain("⏺ Grep")
+    expect(cardText).toContain("⏺ Bash")
+    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+  })
+
+  test("holds turn open on same-batch Turn-end + Wake-Turn-start across multiple background subagents", async () => {
+    const { testServer, sendFrame, sessionUpdates } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-multiwake" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", {
+          sessionId: "s-multiwake",
+          prompt: [{ type: "text", text: "review all" }]
+        })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Launch turn spawns 2 background subagents and ends
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_traj", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_traj",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_traj",
+          backgrounded: true,
+          workId: "w_traj"
+        }
+      },
+      {
+        op: "row.appended",
+        row: { rowId: 4, kind: "toolCall", toolCallId: "call_spec", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 5,
+          kind: "subagent",
+          parentToolCallId: "call_spec",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_spec",
+          backgrounded: true,
+          workId: "w_spec"
+        }
+      },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+
+    // Both subagents settle before Wake 2
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_traj",
+          subagentType: "Explore",
+          status: "completed",
+          childSessionId: "ch_traj",
+          backgrounded: true,
+          workId: "w_traj"
+        }
+      },
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 5,
+          kind: "subagent",
+          parentToolCallId: "call_spec",
+          subagentType: "Explore",
+          status: "completed",
+          childSessionId: "ch_spec",
+          backgrounded: true,
+          workId: "w_spec"
+        }
+      }
+    ])
+
+    // Wake 2 delivers call_traj only, then finishes in the SAME batch that Wake 3 opens!
+    await sendFrame([
+      { op: "state.updated", patch: { control: { phase: "running" } } },
+      { op: "row.appended", row: { rowId: 20, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.upserted",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_traj", name: "Agent", status: "completed" }
+      },
+      {
+        op: "row.appended",
+        row: { rowId: 21, kind: "assistantText", text: "เหลือ Spec axis อีกแกนเดียวครับ", state: "complete" }
+      }
+    ])
+    await sendFrame([
+      { op: "row.upserted", row: { rowId: 20, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } },
+      { op: "state.updated", patch: { control: { phase: "running" } } },
+      { op: "row.appended", row: { rowId: 30, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.upserted",
+        row: { rowId: 4, kind: "toolCall", toolCallId: "call_spec", name: "Agent", status: "completed" }
+      }
+    ])
+
+    // Must NOT settle prematurely during > grace wait while Wake 3 is active —
+    // a premature end_turn here resolves the prompt before Wake 3 even streams,
+    // which the final stopReason assertion alone could not distinguish.
+    let earlyStop: string | undefined
+    let earlyError: unknown
+    const settled = Effect.runPromise(Fiber.join(promptFiber)).then(
+      (r) => {
+        earlyStop = (r as { stopReason: string }).stopReason
+        return r
+      },
+      (e) => {
+        earlyError = e
+        throw e
+      }
+    )
+    await new Promise((r) => setTimeout(r, 110))
+    expect(earlyError).toBeUndefined()
+    expect(earlyStop).toBeUndefined()
+    expect(
+      sessionUpdates().some(
+        (u) =>
+          u.sessionUpdate === "agent_message_chunk" &&
+          u.content !== undefined &&
+          !Array.isArray(u.content) &&
+          (u.content.text ?? "").includes("เหลือ Spec")
+      )
+    ).toBe(true)
+
+    // Wake 3 finishes Spec summary cleanly -> now resolves end_turn
+    await sendFrame([
+      {
+        op: "row.appended",
+        row: { rowId: 31, kind: "assistantText", text: "ครบทั้ง 3 แกนแล้วครับ", state: "complete" }
+      },
+      { op: "row.upserted", row: { rowId: 30, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
+    ])
+    expect(((await settled) as { stopReason: string }).stopReason).toBe("end_turn")
+  })
+
+  test("holds turn open when a wake Turn starts while deadStreamProbe.probeTurn is in flight", async () => {
+    let probeCalls = 0
+    const slowProbe = {
+      probeTurn: () =>
+        Effect.promise(async () => {
+          probeCalls += 1
+          await new Promise((r) => setTimeout(r, probeCalls === 1 ? 50 : 5))
+          return undefined
+        })
+    } as unknown as DeadStreamProbe["Service"]
+
+    const { testServer, sendFrame } = makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 40,
+      deadStreamProbe: slowProbe
+    })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-probe" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-probe", prompt: [{ type: "text", text: "check" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Initial Turn completes -> onTurnComplete starts awaiting slowProbe.probeTurn (50ms).
+    // Do NOT await sendFrame yet so we can inject the wake Turn while probeTurn is in flight.
+    const firstTurnDone = sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+    // While probeTurn is still running (at ~15ms), a wake Turn starts!
+    await new Promise((r) => setTimeout(r, 15))
+    await sendFrame([
+      { op: "state.updated", patch: { control: { phase: "running" } } },
+      { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } }
+    ])
+    await firstTurnDone
+    // Wait past the 50ms probeTurn completion; prompt MUST stay open for the wake Turn
+    await new Promise((r) => setTimeout(r, 70))
+
+    // Now finish the wake Turn cleanly
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 3, kind: "assistantText", text: "เสร็จสิ้นครับ", state: "complete" } },
+      { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
+    ])
+    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    expect(probeCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  test("a faulted turn drops the parked summary and buffered child updates instead of emitting mid-sentence garbage", async () => {
+    let summaryCalls = 0
+    const { testServer, sendFrame, sendChildFrame, sessionUpdates, requireHandlers } = makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60,
+      listSubagents: () => {
+        summaryCalls += 1
+        return Effect.succeed({
+          revision: summaryCalls,
+          running: [
+            {
+              childSessionId: "ch_fail",
+              toolCallId: "call_fail",
+              subagentType: "Explore",
+              title: "Failing batch",
+              status: "running"
+            }
+          ],
+          ended: { total: 0, items: [] }
+        })
+      }
+    })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-faildrop" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-faildrop", prompt: [{ type: "text", text: "crash" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Subagent spawns, then a wake Turn streams text with a child update in flight
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_fail", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_fail",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_fail",
+          backgrounded: true,
+          workId: "w_fail"
+        }
+      },
+      { op: "row.appended", row: { rowId: 4, kind: "assistantText", text: "กำลังตรวจ", state: "streaming" } }
+    ])
+    await sendChildFrame("ch_fail", [
+      {
+        op: "row.appended",
+        row: { rowId: 100, kind: "toolCall", toolCallId: "inner_fail", name: "Read", status: "running" }
+      }
+    ])
+
+    // The batch summary fires while still streaming -> parked in pendingSummaryText
+    await new Promise((r) => setTimeout(r, 1600))
+    expect(summaryCalls).toBeGreaterThanOrEqual(1)
+
+    // Runtime faults mid-stream: failTurn must drop the parked summary (and the
+    // still-streaming buffers), not emit a half sentence after the failure.
+    await Effect.runPromise(requireHandlers().onLifecycle({ state: "faulted", error: "daemon crashed" }))
+    const err = await Effect.runPromise(Effect.flip(Fiber.join(promptFiber)))
+    expect(err._tag).toBe("AcpMethodError")
+    expect(err.message).toContain("daemon crashed")
+    const textOf = (u: AcpUpdate): string =>
+      u.content !== undefined && !Array.isArray(u.content) ? (u.content.text ?? "") : ""
+    expect(
+      sessionUpdates().some((u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).startsWith("Subagents —"))
+    ).toBe(false)
+    expect(sessionUpdates().some((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "inner_fail")).toBe(
+      false
+    )
+  })
+
+  test("defers a NEW subagent card (tool_call) while assistant text streams, flushing it on settle", async () => {
+    const { testServer, sendFrame, sessionUpdates } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-newcard" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-newcard", prompt: [{ type: "text", text: "review" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Wake Turn streams text; mid-stream a SECOND background subagent spawns
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      { op: "row.appended", row: { rowId: 2, kind: "assistantText", text: "กำลังสรุป", state: "streaming" } }
+    ])
+    await sendFrame([
+      {
+        op: "row.appended",
+        row: { rowId: 3, kind: "toolCall", toolCallId: "call_new", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 4,
+          kind: "subagent",
+          parentToolCallId: "call_new",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_new",
+          backgrounded: true,
+          workId: "w_new"
+        }
+      }
+    ])
+
+    // The new subagent card MUST NOT emit mid-sentence — it splits the
+    // client's assistant segment exactly like a mid-stream update would.
+    // (The Agent tool's own launch card, name "Agent", is not a subagent card.)
+    const midStream = sessionUpdates()
+    expect(midStream.some((u) => u.name === "subagent" && u.toolCallId === "call_new")).toBe(false)
+
+    // Text settles -> the deferred card flushes with its backgrounded metadata
+    await sendFrame([
+      { op: "row.upserted", row: { rowId: 2, kind: "assistantText", text: "กำลังสรุปครับ", state: "complete" } }
+    ])
+    const flushedCard = sessionUpdates().find(
+      (u) => u.sessionUpdate === "tool_call" && u.toolCallId === "call_new" && u.name === "subagent"
+    )
+    expect(flushedCard).toBeDefined()
+    expect(flushedCard?._meta).toMatchObject({ backgrounded: true })
+
+    // Deliver the subagent's result so the prompt resolves through the wake grace
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: { rowId: 3, kind: "toolCall", toolCallId: "call_new", name: "Agent", status: "completed" }
+      },
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 4,
+          kind: "subagent",
+          parentToolCallId: "call_new",
+          subagentType: "Explore",
+          status: "completed",
+          childSessionId: "ch_new",
+          backgrounded: true,
+          workId: "w_new"
+        }
+      },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
+    ])
+    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 })
