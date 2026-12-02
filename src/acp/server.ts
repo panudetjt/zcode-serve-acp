@@ -60,7 +60,7 @@ interface BridgeSession {
    * full-state updates) deferred while an assistant text row is actively
    * streaming — emitting a tool_call / tool_call_update mid-sentence closes
    * the Client's assistant segment and splits words across blocks (see
-   * splitsAssistantStream for the exact family).
+   * shouldDeferWhileStreaming for the exact family).
    */
   readonly pendingChildUpdates: Map<string, AcpUpdate>
   /** Batch summary deferred while an assistant text row is actively streaming. */
@@ -670,16 +670,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     })
 
   /**
-   * Whether an update closes the Client's assistant segment mid-word when
-   * emitted while an assistant text row streams (issue #35): every unkeyed
-   * emission does, so this covers subagent cards — and, like them, the
-   * background Agent/Task launch cards (`tool_call`, name "Agent"/"Task") and
-   * any tool card the daemon marked `_meta.backgrounded`. Foreground tool
-   * cards (Read/Bash/…) deliberately stay live: deferring everything is the
-   * consistent rule, but it holds legitimate progress display hostage until
-   * the text settles, so the deferral stays scoped to the background family.
+   * Whether an update should be deferred while an assistant text row is
+   * streaming. Unkeyed emissions close the Client's assistant segment mid-word;
+   * foreground tool cards (Read/Bash/…) stay live so progress remains visible,
+   * while the background family (subagent cards, Agent/Task launch cards, and
+   * any `_meta.backgrounded` tool card) defers until the assistant text settles.
    */
-  const splitsAssistantStream = (update: AcpUpdate): boolean => {
+  const shouldDeferWhileStreaming = (update: AcpUpdate): boolean => {
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false
     if (update.toolCallId === undefined) return false
     if (update.name === "subagent" || update.name === "Agent" || update.name === "Task") return true
@@ -688,7 +685,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       typeof meta === "object" &&
       meta !== null &&
       !Array.isArray(meta) &&
-      (meta as { backgrounded?: unknown }).backgrounded === true
+      "backgrounded" in meta &&
+      meta.backgrounded === true
     )
   }
 
@@ -754,7 +752,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         const at = yield* Clock.currentTimeMillis
         const deferWhileStreaming = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
         for (const update of emitUpdates) {
-          const deferKey = deferWhileStreaming && splitsAssistantStream(update) ? update.toolCallId : undefined
+          const deferKey = deferWhileStreaming && shouldDeferWhileStreaming(update) ? update.toolCallId : undefined
           if (deferKey !== undefined) {
             bridge.pendingChildUpdates.set(deferKey, update)
             continue
