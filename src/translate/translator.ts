@@ -350,7 +350,11 @@ export class FrameTranslator {
   private workToTool = new Map<string, string>() // workId / childSessionId → toolCallId
   private backgroundedSubagentKeys = new Set<string>()
   private deliveredSubagentTools = new Set<string>()
-  private undeliveredSubagentTools = new Set<string>()
+  // Subagents whose finished result no Turn has delivered yet. Keys mix id
+  // namespaces by necessity: the toolCallId once a row/RPC bound one, else the
+  // raw workId / childSessionId — the subagent-row path re-keys entries onto
+  // the toolCallId when it arrives. (deliveredSubagentTools is toolCallIds only.)
+  private undeliveredSubagentKeys = new Set<string>()
   private foregroundTurnActive = false
 
   constructor(private readonly log: (...parts: unknown[]) => void) {}
@@ -373,7 +377,7 @@ export class FrameTranslator {
     this.workToTool.clear()
     this.backgroundedSubagentKeys.clear()
     this.deliveredSubagentTools.clear()
-    this.undeliveredSubagentTools.clear()
+    this.undeliveredSubagentKeys.clear()
     this.foregroundTurnActive = true
   }
 
@@ -434,7 +438,7 @@ export class FrameTranslator {
    * opens wake Turns delivering `<task-notification>`.
    */
   hasUndeliveredBackgroundSubagentResult(): boolean {
-    return this.undeliveredSubagentTools.size > 0
+    return this.undeliveredSubagentKeys.size > 0
   }
 
   private hasRunningSubagentForTool(toolCallId: string): boolean {
@@ -444,6 +448,11 @@ export class FrameTranslator {
     return false
   }
 
+  /**
+   * The stable key for a background subagent: its toolCallId when a row or RPC
+   * binding exists, else the raw workId / childSessionId (re-keyed onto the
+   * toolCallId once the row arrives — see undeliveredSubagentKeys).
+   */
   private resolveSubagentKey(workId: string | undefined, childSessionId: string | undefined): string | undefined {
     if (childSessionId !== undefined && childSessionId !== "") {
       const byChild = this.childTool.get(childSessionId) ?? this.workToTool.get(childSessionId)
@@ -486,7 +495,7 @@ export class FrameTranslator {
           !this.deliveredSubagentTools.has(key) &&
           (deliveredInBatch === undefined || !deliveredInBatch.has(key))
         ) {
-          this.undeliveredSubagentTools.add(key)
+          this.undeliveredSubagentKeys.add(key)
         }
       }
     }
@@ -657,7 +666,7 @@ export class FrameTranslator {
       }
     }
     if (settledBackground && !this.deliveredSubagentTools.has(toolCallId)) {
-      this.undeliveredSubagentTools.add(toolCallId)
+      this.undeliveredSubagentKeys.add(toolCallId)
     }
     return true
   }
@@ -700,6 +709,15 @@ export class FrameTranslator {
     const pendingInteractions: PendingInteraction[] = []
     const newChildren: string[] = []
     const settledChildren: string[] = []
+    // A wake Turn starting in the same delta batch as the previous Turn's
+    // completion supersedes the earlier terminal flags — from here the running
+    // phase (control patch or turnHeader row) owns the lifecycle again.
+    const supersedeTerminalFlags = (): void => {
+      turnComplete = false
+      turnFailed = false
+      turnCancelled = false
+      errorMessage = undefined
+    }
 
     const envelope = unwrapEnvelope(payload)
     if (envelope !== undefined) {
@@ -739,6 +757,7 @@ export class FrameTranslator {
     // that delivers `<task-notification>` via applyBackgroundTaskNotification
     // in the same delta batch as turnHeader state="running").
     let batchStartsTurn = false
+    let sawUserInput = false
     const deliveredInBatch = new Set<string>()
     for (const delta of deltas) {
       const d = rec(delta)
@@ -757,6 +776,7 @@ export class FrameTranslator {
             batchStartsTurn = true
           }
         }
+        if (row.kind === "userInput") sawUserInput = true
       }
     }
 
@@ -836,12 +856,7 @@ export class FrameTranslator {
               (control !== undefined ? str(recAt(control, "lastError"), "message") : undefined) ??
               "Turn execution failed in daemon"
           } else if (phase === "running" || phase === "prewarming") {
-            // A wake Turn starting in the same delta batch as the previous
-            // Turn's completion supersedes the earlier terminal flags.
-            turnComplete = false
-            turnFailed = false
-            turnCancelled = false
-            errorMessage = undefined
+            supersedeTerminalFlags()
             this.turnPhase = "running"
             this.foregroundTurnActive = true
           }
@@ -997,12 +1012,7 @@ export class FrameTranslator {
           this.pendingInteractionsCount = 0
           this.foregroundTurnActive = false
         } else if (state.includes("running") || state.includes("start")) {
-          // A new turnHeader starting in the same delta batch as the previous
-          // turn's completion supersedes the earlier terminal flags.
-          turnComplete = false
-          turnFailed = false
-          turnCancelled = false
-          errorMessage = undefined
+          supersedeTerminalFlags()
           this.turnHeaderState = "running"
           this.foregroundTurnActive = true
         }
@@ -1111,16 +1121,13 @@ export class FrameTranslator {
         const toolCallId =
           existing?.toolCallId ?? parentToolCallId ?? (workId !== undefined ? `sub_${workId}` : `sub_${rowId}`)
         const rawChildSessionId = str(row.raw, "childSessionId")
-        if (workId !== undefined && workId !== "") {
-          this.workToTool.set(workId, toolCallId)
-          if (this.undeliveredSubagentTools.delete(workId) && !this.deliveredSubagentTools.has(toolCallId)) {
-            this.undeliveredSubagentTools.add(toolCallId)
-          }
-        }
-        if (rawChildSessionId !== undefined && rawChildSessionId !== "") {
-          this.workToTool.set(rawChildSessionId, toolCallId)
-          if (this.undeliveredSubagentTools.delete(rawChildSessionId) && !this.deliveredSubagentTools.has(toolCallId)) {
-            this.undeliveredSubagentTools.add(toolCallId)
+        for (const key of [workId, rawChildSessionId]) {
+          if (key === undefined || key === "") continue
+          this.workToTool.set(key, toolCallId)
+          // Re-key a pending undelivered marker onto the now-known toolCallId so
+          // delivery matching (deliveredSubagentTools) can see it.
+          if (this.undeliveredSubagentKeys.delete(key) && !this.deliveredSubagentTools.has(toolCallId)) {
+            this.undeliveredSubagentKeys.add(toolCallId)
           }
         }
 
@@ -1147,9 +1154,9 @@ export class FrameTranslator {
           if (settledWorkId !== undefined) this.runningBackgroundSubagentWorks.delete(settledWorkId)
           if (backgrounded && prevRunningEntry !== undefined) {
             if (!this.deliveredSubagentTools.has(toolCallId) && !deliveredInBatch.has(toolCallId) && !batchStartsTurn) {
-              this.undeliveredSubagentTools.add(toolCallId)
+              this.undeliveredSubagentKeys.add(toolCallId)
             } else {
-              this.undeliveredSubagentTools.delete(toolCallId)
+              this.undeliveredSubagentKeys.delete(toolCallId)
             }
             this.deliveredSubagentTools.delete(toolCallId)
           }
@@ -1351,7 +1358,7 @@ export class FrameTranslator {
         const isTrackedBackgroundSubagent =
           resolvedToolCallId !== undefined &&
           (this.hasRunningSubagentForTool(resolvedToolCallId) ||
-            this.undeliveredSubagentTools.has(resolvedToolCallId) ||
+            this.undeliveredSubagentKeys.has(resolvedToolCallId) ||
             this.backgroundedSubagentKeys.has(resolvedToolCallId))
         if (resolvedToolCallId !== undefined && isTrackedBackgroundSubagent) {
           if (batchStartsTurn) {
@@ -1361,7 +1368,7 @@ export class FrameTranslator {
             // any OTHER finished subagents queued in undeliveredSubagentTools.
             deliveredInBatch.add(resolvedToolCallId)
             this.deliveredSubagentTools.add(resolvedToolCallId)
-            this.undeliveredSubagentTools.delete(resolvedToolCallId)
+            this.undeliveredSubagentKeys.delete(resolvedToolCallId)
           }
           if (status === "completed" && this.hasRunningSubagentForTool(resolvedToolCallId)) {
             // A background Agent/Task toolCall finishes immediately with an
@@ -1417,10 +1424,13 @@ export class FrameTranslator {
       }
     }
 
-    if (batchStartsTurn && deliveredInBatch.size === 0) {
-      // Turn opened without per-tool applyBackgroundTaskNotification rows
-      // (e.g. a user prompt or single-wake batch without toolCall upserts).
-      this.undeliveredSubagentTools.clear()
+    if (batchStartsTurn && sawUserInput && deliveredInBatch.size === 0) {
+      // A fresh user-prompt Turn opened without per-tool
+      // applyBackgroundTaskNotification rows: anything still queued undelivered
+      // is stale (the bridge's own startTurn clears; foreign prompts clear
+      // here). A wake Turn without upserts must NOT clear — its markers are
+      // what keep the prompt open for the subagent still owed a delivery.
+      this.undeliveredSubagentKeys.clear()
     }
 
     return this.result(updates, {

@@ -2705,8 +2705,84 @@ describe("AcpServer Effect handler", () => {
     expect(
       sessionUpdates().some((u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).startsWith("Subagents —"))
     ).toBe(false)
-    expect(
-      sessionUpdates().some((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "inner_fail")
-    ).toBe(false)
+    expect(sessionUpdates().some((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "inner_fail")).toBe(
+      false
+    )
+  })
+
+  test("defers a NEW subagent card (tool_call) while assistant text streams, flushing it on settle", async () => {
+    const { testServer, sendFrame, sessionUpdates } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-newcard" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-newcard", prompt: [{ type: "text", text: "review" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Wake Turn streams text; mid-stream a SECOND background subagent spawns
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      { op: "row.appended", row: { rowId: 2, kind: "assistantText", text: "กำลังสรุป", state: "streaming" } }
+    ])
+    await sendFrame([
+      {
+        op: "row.appended",
+        row: { rowId: 3, kind: "toolCall", toolCallId: "call_new", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 4,
+          kind: "subagent",
+          parentToolCallId: "call_new",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_new",
+          backgrounded: true,
+          workId: "w_new"
+        }
+      }
+    ])
+
+    // The new subagent card MUST NOT emit mid-sentence — it splits the
+    // client's assistant segment exactly like a mid-stream update would.
+    // (The Agent tool's own launch card, name "Agent", is not a subagent card.)
+    const midStream = sessionUpdates()
+    expect(midStream.some((u) => u.name === "subagent" && u.toolCallId === "call_new")).toBe(false)
+
+    // Text settles -> the deferred card flushes with its backgrounded metadata
+    await sendFrame([
+      { op: "row.upserted", row: { rowId: 2, kind: "assistantText", text: "กำลังสรุปครับ", state: "complete" } }
+    ])
+    const flushedCard = sessionUpdates().find(
+      (u) => u.sessionUpdate === "tool_call" && u.toolCallId === "call_new" && u.name === "subagent"
+    )
+    expect(flushedCard).toBeDefined()
+    expect(flushedCard?._meta).toMatchObject({ backgrounded: true })
+
+    // Deliver the subagent's result so the prompt resolves through the wake grace
+    await sendFrame([
+      {
+        op: "row.upserted",
+        row: { rowId: 3, kind: "toolCall", toolCallId: "call_new", name: "Agent", status: "completed" }
+      },
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 4,
+          kind: "subagent",
+          parentToolCallId: "call_new",
+          subagentType: "Explore",
+          status: "completed",
+          childSessionId: "ch_new",
+          backgrounded: true,
+          workId: "w_new"
+        }
+      },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } },
+      { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
+    ])
+    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 })
