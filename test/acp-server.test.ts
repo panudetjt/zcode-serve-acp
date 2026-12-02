@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { Clock, Effect, Fiber } from "effect"
+import { Clock, Effect, Fiber, Layer, Latch } from "effect"
 import { FileSystem } from "effect/FileSystem"
+import { TestClock } from "effect/testing"
 import { AcpServer } from "../src/acp/server.ts"
 import type { McpServer } from "../src/acp/protocol.ts"
 import { ClientRequestError } from "../src/errors.ts"
@@ -19,6 +20,27 @@ const mockLog: Log["Service"] = {
   debug: () => Effect.void,
   warn: () => Effect.void,
   debugSync: () => {}
+}
+
+/**
+ * One TestClock shared by every effect a test runs (server dispatch, frame
+ * injection, clock adjustments), so the server's `Effect.sleep` fibers — the
+ * 400ms card throttle window, the 1.5s summary debounce, the quiet window, the
+ * wake grace — read virtual time and `adjust` drives them deterministically
+ * (issue #38: real-timer sleeps were flake-prone on loaded CI runners).
+ *
+ * The context carries BOTH the TestClock and its tracking scheduler (what
+ * `TestClock.layer` builds), and every run goes through
+ * `Effect.runPromiseWith(context)`, so woken fibers are executed under the
+ * scheduler the TestClock docs require for ordered sleeps.
+ */
+async function makeTestClockRun(): Promise<{
+  run: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
+  adjust: (millis: number) => Promise<void>
+}> {
+  const context = await Effect.runPromise(Effect.scoped(Layer.build(TestClock.layer())))
+  const run = Effect.runPromiseWith(context)
+  return { run, adjust: (millis: number) => run(TestClock.adjust(`${millis} millis`)) }
 }
 
 const sampleModels: AvailableModel[] = [
@@ -1084,15 +1106,21 @@ describe("AcpServer Effect handler", () => {
   })
 
   test("subagent drill-down: child subscription, batch summary, and settle unsubscribe", async () => {
+    const { run, adjust } = await makeTestClockRun()
     let capturedHandlers: any
     const notifications: Array<{ method: string; params: any }> = []
     const subscribedChildren: string[] = []
     const unsubscribedChildren: string[] = []
     let listSubagentsCalls = 0
+    const promptStarted = Latch.makeUnsafe()
 
     const mockSession = {
       createSession: () => Effect.succeed({ models: sampleModels, skills: [], raw: undefined }),
-      sendPrompt: () => Effect.succeed({ inputId: "inp-sub" }),
+      sendPrompt: () =>
+        Effect.sync(() => {
+          promptStarted.openUnsafe()
+          return { inputId: "inp-sub" }
+        }),
       setMode: () => Effect.void,
       sendCommand: () => Effect.void,
       resolveInteraction: () => Effect.succeed({ resolved: true }),
@@ -1142,17 +1170,17 @@ describe("AcpServer Effect handler", () => {
       fallbackModels: Effect.succeed(sampleModels)
     })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "sub-sess" }))
+    await run(testServer.handle("session/new", { sessionId: "sub-sess" }))
 
-    const promptFiber = await Effect.runPromise(
+    const promptFiber = await run(
       Effect.forkDetach(
         testServer.handle("session/prompt", { sessionId: "sub-sess", prompt: [{ type: "text", text: "go" }] })
       )
     )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(promptStarted.await)
 
     // Subagent row with a childSessionId → subscribeChild + armed summary.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1173,11 +1201,11 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 40))
+    await adjust(1)
     expect(subscribedChildren).toEqual(["child-x"])
 
     // Debounce window (1.5s) → listSubagents → one batch-summary content chunk.
-    await new Promise((r) => setTimeout(r, 1800))
+    await adjust(1800)
     expect(listSubagentsCalls).toBe(1)
     const summaries = notifications.filter(
       (n) => n.method === "session/update" && n.params?.update?.sessionUpdate === "agent_message_chunk"
@@ -1187,7 +1215,7 @@ describe("AcpServer Effect handler", () => {
     expect(summaries[0]!.params.update.content.text).toContain("▸ Explore: Scan")
 
     // Settle the child → unsubscribe (and a second summary refresh armed).
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1208,11 +1236,11 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 40))
+    await adjust(1)
     expect(unsubscribedChildren).toEqual(["child-x"])
 
     // End the turn.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1220,19 +1248,25 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    const promptResult = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    const promptResult = (await run(Fiber.join(promptFiber))) as { stopReason: string }
     expect(promptResult.stopReason).toBe("end_turn")
   })
 
   test("subagent summary skips when the turn ended during the debounce window", async () => {
+    const { run, adjust } = await makeTestClockRun()
     let capturedHandlers: any
     const notifications: Array<{ method: string; params: any }> = []
     const subscribed: string[] = []
     let listSubagentsCalls = 0
+    const promptStarted = Latch.makeUnsafe()
 
     const mockSession = {
       createSession: () => Effect.succeed({ models: sampleModels, skills: [], raw: undefined }),
-      sendPrompt: () => Effect.succeed({ inputId: "inp-e1" }),
+      sendPrompt: () =>
+        Effect.sync(() => {
+          promptStarted.openUnsafe()
+          return { inputId: "inp-e1" }
+        }),
       setMode: () => Effect.void,
       sendCommand: () => Effect.void,
       resolveInteraction: () => Effect.succeed({ resolved: true }),
@@ -1264,17 +1298,17 @@ describe("AcpServer Effect handler", () => {
       fallbackModels: Effect.succeed(sampleModels)
     })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "sub-edge-1" }))
-    const promptFiber = await Effect.runPromise(
+    await run(testServer.handle("session/new", { sessionId: "sub-edge-1" }))
+    const promptFiber = await run(
       Effect.forkDetach(
         testServer.handle("session/prompt", { sessionId: "sub-edge-1", prompt: [{ type: "text", text: "go" }] })
       )
     )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(promptStarted.await)
 
     // Two children in one sighting: the second arm hits the debounce guard;
     // the failing subscribe lands in tolerate's logged onFail.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1307,12 +1341,12 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 40))
+    await adjust(1)
     expect(subscribed).toEqual(["child-y"])
 
     // Turn ends while the summary debounce is pending → the fiber wakes, sees
     // no turn, and skips the RPC entirely.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1320,27 +1354,33 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 1700))
+    await adjust(1700)
     expect(listSubagentsCalls).toBe(0)
     expect(
       notifications.filter(
         (n) => n.method === "session/update" && n.params?.update?.sessionUpdate === "agent_message_chunk"
       )
     ).toEqual([])
-    const promptResult = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    const promptResult = (await run(Fiber.join(promptFiber))) as { stopReason: string }
     expect(promptResult.stopReason).toBe("end_turn")
-  }, 20_000)
+  })
 
   test("summary tolerates listSubagents failure, cross-fills bindings, and onChildFrame emits card updates", async () => {
+    const { run, adjust } = await makeTestClockRun()
     let capturedHandlers: any
     const notifications: Array<{ method: string; params: any }> = []
     const subscribed: string[] = []
     let listSubagentsCalls = 0
     let listMode: "fail" | "bindable" = "fail"
+    const promptStarted = Latch.makeUnsafe()
 
     const mockSession = {
       createSession: () => Effect.succeed({ models: sampleModels, skills: [], raw: undefined }),
-      sendPrompt: () => Effect.succeed({ inputId: "inp-e2" }),
+      sendPrompt: () =>
+        Effect.sync(() => {
+          promptStarted.openUnsafe()
+          return { inputId: "inp-e2" }
+        }),
       setMode: () => Effect.void,
       sendCommand: () => Effect.void,
       resolveInteraction: () => Effect.succeed({ resolved: true }),
@@ -1385,17 +1425,17 @@ describe("AcpServer Effect handler", () => {
       fallbackModels: Effect.succeed(sampleModels)
     })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "sub-edge-2" }))
-    const promptFiber = await Effect.runPromise(
+    await run(testServer.handle("session/new", { sessionId: "sub-edge-2" }))
+    const promptFiber = await run(
       Effect.forkDetach(
         testServer.handle("session/prompt", { sessionId: "sub-edge-2", prompt: [{ type: "text", text: "go" }] })
       )
     )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(promptStarted.await)
 
     // A card the RPC can bind to, plus a child sighting → armed summary that
     // will hit the failing listSubagents.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1417,7 +1457,7 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 1700))
+    await adjust(1700)
     expect(listSubagentsCalls).toBe(1)
     expect(
       notifications.filter(
@@ -1426,7 +1466,7 @@ describe("AcpServer Effect handler", () => {
     ).toEqual([])
 
     // Close turn 1 — one turn at a time, like a real client.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1434,19 +1474,20 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    const promptResult1 = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    const promptResult1 = (await run(Fiber.join(promptFiber))) as { stopReason: string }
     expect(promptResult1.stopReason).toBe("end_turn")
 
     // Second turn + sighting with a succeeding RPC → cross-fill binds the
     // child onto the tc-x card and emits the batch overview.
-    const promptFiber2 = await Effect.runPromise(
+    promptStarted.closeUnsafe()
+    const promptFiber2 = await run(
       Effect.forkDetach(
         testServer.handle("session/prompt", { sessionId: "sub-edge-2", prompt: [{ type: "text", text: "go 2" }] })
       )
     )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(promptStarted.await)
     listMode = "bindable"
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1467,7 +1508,7 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    await new Promise((r) => setTimeout(r, 1700))
+    await adjust(1700)
     expect(listSubagentsCalls).toBe(2)
     expect(subscribed).toContain("child-bind")
     const summaries = notifications.filter(
@@ -1477,7 +1518,7 @@ describe("AcpServer Effect handler", () => {
     expect(summaries[0]!.params.update.content.text).toContain("Subagents — 1 running, 0 done")
 
     // onChildFrame: bound child frame → card update; unknown child → nothing.
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onChildFrame("child-bind", {
         payload: {
           kind: "deltas",
@@ -1491,10 +1532,10 @@ describe("AcpServer Effect handler", () => {
     expect(cardUpdates).toHaveLength(1)
     expect(cardUpdates[0]!.params.update.toolCallId).toBe("tc-x")
     const before = notifications.length
-    await Effect.runPromise(capturedHandlers.onChildFrame("ghost", { payload: { kind: "deltas", deltas: [] } }))
+    await run(capturedHandlers.onChildFrame("ghost", { payload: { kind: "deltas", deltas: [] } }))
     expect(notifications.length).toBe(before)
 
-    await Effect.runPromise(
+    await run(
       capturedHandlers.onConversationFrame({
         payload: {
           kind: "deltas",
@@ -1502,9 +1543,9 @@ describe("AcpServer Effect handler", () => {
         }
       })
     )
-    const promptResult2 = (await Effect.runPromise(Fiber.join(promptFiber2))) as { stopReason: string }
+    const promptResult2 = (await run(Fiber.join(promptFiber2))) as { stopReason: string }
     expect(promptResult2.stopReason).toBe("end_turn")
-  }, 20_000)
+  })
 
   test("foreign turn (no prompt in flight): assistant text buffers and flushes as one tool_call card at Turn end", async () => {
     let capturedHandlers: any
@@ -1575,11 +1616,12 @@ describe("AcpServer Effect handler", () => {
     expect(after).toHaveLength(1)
   })
 
-  function makeBackgroundSubagentHarness(opts?: {
+  async function makeBackgroundSubagentHarness(opts?: {
     subagentWakeGraceMs?: number
     listSubagents?: () => Effect.Effect<SubagentsSnapshot>
     deadStreamProbe?: DeadStreamProbe["Service"]
   }) {
+    const { run, adjust } = await makeTestClockRun()
     let capturedHandlers: SessionHandlers<unknown> | undefined
     const notifications: Array<{ method: string; params: unknown }> = []
     const subscribed: string[] = []
@@ -1589,11 +1631,19 @@ describe("AcpServer Effect handler", () => {
       running: [],
       ended: { total: 0, items: [] }
     }
+    // Opened by the mock sendPrompt: awaiting it after forking session/prompt
+    // deterministically pins the prompt fiber past startTurn, where the old
+    // tests waited a real 20ms.
+    const promptStarted = Latch.makeUnsafe()
     const mockSession: ServeSession = {
       createSession: () =>
         Effect.succeed({ daemonSessionId: "daemon-bg", models: sampleModels, skills: [], raw: undefined }),
       setMcpServers: () => Effect.void,
-      sendPrompt: () => Effect.succeed({ inputId: "inp-bg" }),
+      sendPrompt: () =>
+        Effect.sync(() => {
+          promptStarted.openUnsafe()
+          return { inputId: "inp-bg" }
+        }),
       setMode: () => Effect.void,
       sendCommand: () => Effect.void,
       resolveInteraction: () => Effect.succeed({ resolved: true }),
@@ -1633,9 +1683,15 @@ describe("AcpServer Effect handler", () => {
       return capturedHandlers
     }
     const sendFrame = (deltas: unknown[]) =>
-      Effect.runPromise(requireHandlers().onConversationFrame({ payload: { kind: "deltas", deltas } }))
+      run(requireHandlers().onConversationFrame({ payload: { kind: "deltas", deltas } }))
     const sendChildFrame = (childId: string, deltas: unknown[]) =>
-      Effect.runPromise(requireHandlers().onChildFrame(childId, { payload: { kind: "deltas", deltas } }))
+      run(requireHandlers().onChildFrame(childId, { payload: { kind: "deltas", deltas } }))
+    /** Fork session/prompt and wait until it reached sendPrompt (past startTurn). */
+    const runPrompt = (args: { sessionId: string } & Record<string, unknown>) => {
+      promptStarted.closeUnsafe()
+      const fiber = run(Effect.forkDetach(testServer.handle("session/prompt", args)))
+      return run(promptStarted.await).then(() => fiber)
+    }
     const sessionUpdates = (): AcpUpdate[] =>
       notifications.filter((n) => n.method === "session/update").map((n) => (n.params as { update: AcpUpdate }).update)
     return {
@@ -1646,24 +1702,22 @@ describe("AcpServer Effect handler", () => {
       sendFrame,
       sendChildFrame,
       sessionUpdates,
-      requireHandlers
+      requireHandlers,
+      run,
+      adjust,
+      runPrompt
     }
   }
 
   test("background subagents: keeps session/prompt open through child streaming and wake Turn(s) without leaking launch ACK", async () => {
-    const { testServer, subscribed, unsubscribed, sendFrame, sendChildFrame, sessionUpdates } =
-      makeBackgroundSubagentHarness({ subagentWakeGraceMs: 80 })
+    const { testServer, subscribed, unsubscribed, sendFrame, sendChildFrame, sessionUpdates, run, adjust, runPrompt } =
+      await makeBackgroundSubagentHarness({ subagentWakeGraceMs: 80 })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "bg-sub-sess" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "bg-sub-sess",
-          prompt: [{ type: "text", text: "Explore both" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(testServer.handle("session/new", { sessionId: "bg-sub-sess" }))
+    const promptFiber = await runPrompt({
+      sessionId: "bg-sub-sess",
+      prompt: [{ type: "text", text: "Explore both" }]
+    })
 
     // Launch Turn spawns 2 parallel background subagents (ZCode 4.x flow)
     await sendFrame([
@@ -1763,7 +1817,7 @@ describe("AcpServer Effect handler", () => {
     ])
 
     // Prompt must STAY OPEN (even past subagentWakeGraceMs)
-    await new Promise((r) => setTimeout(r, 120))
+    await adjust(120)
     expect(promptFiber.pollUnsafe()).toBeUndefined()
     expect(subscribed).toEqual(["child_1", "child_2"])
 
@@ -1831,7 +1885,7 @@ describe("AcpServer Effect handler", () => {
     ])
 
     // Still open because Subagent 2 is still running
-    await new Promise((r) => setTimeout(r, 120))
+    await adjust(120)
     expect(promptFiber.pollUnsafe()).toBeUndefined()
     expect(unsubscribed).toEqual(["child_1"])
 
@@ -1885,9 +1939,10 @@ describe("AcpServer Effect handler", () => {
       { op: "state.updated", patch: { control: { phase: "completedSuccess", activeWorks: [] } } }
     ])
 
-    const promptResult = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    const promptResult = (await run(Fiber.join(promptFiber))) as { stopReason: string }
     expect(promptResult.stopReason).toBe("end_turn")
-    await new Promise((r) => setTimeout(r, 20))
+    // Flush the forked unsubscribe task of the second settled child.
+    await adjust(1)
     expect(unsubscribed).toEqual(["child_1", "child_2"])
 
     const updates = sessionUpdates()
@@ -1924,17 +1979,14 @@ describe("AcpServer Effect handler", () => {
   })
 
   test("background subagent edge cases: fast mid-turn finish, no-wake grace timeout, cancel, and bash background isolation", async () => {
-    const { testServer, sendFrame } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
+    const { testServer, sendFrame, run, adjust, runPrompt } = await makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60
+    })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "bg-edge-sess" }))
+    await run(testServer.handle("session/new", { sessionId: "bg-edge-sess" }))
 
     // 1. Fast background subagent settles DURING launch Turn → grace window catches wake Turn
-    const fastFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "fast" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const fastFiber = await runPrompt({ sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "fast" }] })
     await sendFrame([
       { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
       {
@@ -1968,23 +2020,22 @@ describe("AcpServer Effect handler", () => {
       { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
     ])
     // Held in wake grace; wake Turn arrives before 60ms elapses
-    await new Promise((r) => setTimeout(r, 20))
+    await adjust(20)
     expect(fastFiber.pollUnsafe()).toBeUndefined()
     await sendFrame([
       { op: "row.appended", row: { rowId: 3, kind: "turnHeader", state: "running" } },
       { op: "row.appended", row: { rowId: 4, kind: "assistantText", text: "Fast wake report", state: "complete" } },
       { op: "row.upserted", row: { rowId: 3, kind: "turnHeader", state: "completedSuccess" } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(fastFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    // The wake Turn's completion re-checks the (never delivered) fast
+    // subagent's marker and re-arms the idempotent grace — crossing it ends the
+    // prompt. (Under real time the join simply waited out the 60ms.)
+    await adjust(80)
+    expect(((await run(Fiber.join(fastFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
 
     // 2. Last subagent settles after launch Turn ended, and NO wake Turn ever arrives → grace ends cleanly
     //    even if unrelated usage_update frames keep arriving
-    const noWakeFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "nowake" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const noWakeFiber = await runPrompt({ sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "nowake" }] })
     await sendFrame([
       { op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } },
       {
@@ -2018,19 +2069,16 @@ describe("AcpServer Effect handler", () => {
       }
     ])
     // Stray metadata update during grace must not push out the deadline
-    await new Promise((r) => setTimeout(r, 25))
+    await adjust(25)
     await sendFrame([
       { op: "state.updated", patch: { usage: { contextWindow: { usedTokens: 100, maxTokens: 1000 } } } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(noWakeFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    // Cross the (idempotently armed) 60ms grace → the prompt ends cleanly
+    await adjust(40)
+    expect(((await run(Fiber.join(noWakeFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
 
     // 3. session/cancel while awaiting background subagent resolves immediately as cancelled
-    const cancelFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "cancel" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const cancelFiber = await runPrompt({ sessionId: "bg-edge-sess", prompt: [{ type: "text", text: "cancel" }] })
     await sendFrame([
       { op: "row.appended", row: { rowId: 20, kind: "turnHeader", state: "running" } },
       {
@@ -2048,19 +2096,14 @@ describe("AcpServer Effect handler", () => {
       },
       { op: "row.upserted", row: { rowId: 20, kind: "turnHeader", state: "completedSuccess" } }
     ])
-    await Effect.runPromise(testServer.handle("session/cancel", { sessionId: "bg-edge-sess" }))
-    expect(((await Effect.runPromise(Fiber.join(cancelFiber))) as { stopReason: string }).stopReason).toBe("cancelled")
+    await run(testServer.handle("session/cancel", { sessionId: "bg-edge-sess" }))
+    expect(((await run(Fiber.join(cancelFiber))) as { stopReason: string }).stopReason).toBe("cancelled")
 
     // 4. Background bash work (e.g. dev server) does NOT hold session/prompt open
-    const bashFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "bg-edge-sess",
-          prompt: [{ type: "text", text: "dev server" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const bashFiber = await runPrompt({
+      sessionId: "bg-edge-sess",
+      prompt: [{ type: "text", text: "dev server" }]
+    })
     await sendFrame([
       { op: "row.appended", row: { rowId: 30, kind: "turnHeader", state: "running" } },
       {
@@ -2069,19 +2112,14 @@ describe("AcpServer Effect handler", () => {
       },
       { op: "row.upserted", row: { rowId: 30, kind: "turnHeader", state: "completedSuccess" } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(bashFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    expect(((await run(Fiber.join(bashFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
 
     // 5. assistantSettled arms 5s quietWindow right before turnComplete with undelivered result →
     //    clearQuiet replaces it with subagentWakeGraceMs (60ms), not the 5s quiet window
-    const quietReplaceFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "bg-edge-sess",
-          prompt: [{ type: "text", text: "quiet-replace" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const quietReplaceFiber = await runPrompt({
+      sessionId: "bg-edge-sess",
+      prompt: [{ type: "text", text: "quiet-replace" }]
+    })
     await sendFrame([
       { op: "row.appended", row: { rowId: 40, kind: "turnHeader", state: "running" } },
       {
@@ -2115,25 +2153,20 @@ describe("AcpServer Effect handler", () => {
       },
       { op: "row.appended", row: { rowId: 42, kind: "assistantText", text: "Launching", state: "complete" } }
     ])
-    const t0 = await Effect.runPromise(Clock.currentTimeMillis)
+    const t0 = await run(Clock.currentTimeMillis)
     await sendFrame([{ op: "row.upserted", row: { rowId: 40, kind: "turnHeader", state: "completedSuccess" } }])
-    expect(((await Effect.runPromise(Fiber.join(quietReplaceFiber))) as { stopReason: string }).stopReason).toBe(
-      "end_turn"
-    )
+    // Cross the 60ms wake grace; the virtual clock only moves when we move it
+    await adjust(100)
+    expect(((await run(Fiber.join(quietReplaceFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
     // Resolved via 60ms wake grace, nowhere near the 5000ms quiet window
-    expect((await Effect.runPromise(Clock.currentTimeMillis)) - t0).toBeLessThan(1000)
+    expect((await run(Clock.currentTimeMillis)) - t0).toBeLessThan(1000)
 
-    // 6. Wake Turn starting ONLY via state.updated control.phase="running" (no turnHeader) clears
-    //    undeliveredBackgroundSubagentResult so wake Turn end resolves immediately without a grace stall
-    const phaseWakeFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "bg-edge-sess",
-          prompt: [{ type: "text", text: "phase-wake" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    // 6. Wake Turn starting ONLY via state.updated control.phase="running" (no turnHeader) keeps
+    //    the undelivered marker until the grace resolves the prompt (bounded stall, not the 5s window)
+    const phaseWakeFiber = await runPrompt({
+      sessionId: "bg-edge-sess",
+      prompt: [{ type: "text", text: "phase-wake" }]
+    })
     await sendFrame([
       { op: "row.appended", row: { rowId: 50, kind: "turnHeader", state: "running" } },
       {
@@ -2174,13 +2207,13 @@ describe("AcpServer Effect handler", () => {
       { op: "row.appended", row: { rowId: 52, kind: "assistantText", text: "Phase wake done", state: "complete" } },
       { op: "state.updated", patch: { control: { phase: "completedSuccess", activeWorks: [] } } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(phaseWakeFiber))) as { stopReason: string }).stopReason).toBe(
-      "end_turn"
-    )
+    // The settle-armed undelivered marker holds the prompt through one grace window
+    await adjust(100)
+    expect(((await run(Fiber.join(phaseWakeFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 
   test("background subagent fallback: summary snapshot settling the last child arms wake grace and ends cleanly", async () => {
-    const { testServer, unsubscribed, sendFrame } = makeBackgroundSubagentHarness({
+    const { testServer, unsubscribed, sendFrame, run, adjust, runPrompt } = await makeBackgroundSubagentHarness({
       subagentWakeGraceMs: 60,
       listSubagents: () =>
         Effect.succeed({
@@ -2201,16 +2234,11 @@ describe("AcpServer Effect handler", () => {
         })
     })
 
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "bg-sum-sess" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "bg-sum-sess",
-          prompt: [{ type: "text", text: "summary settle" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(testServer.handle("session/new", { sessionId: "bg-sum-sess" }))
+    const promptFiber = await runPrompt({
+      sessionId: "bg-sum-sess",
+      prompt: [{ type: "text", text: "summary settle" }]
+    })
     // Spawn background subagent (arms 1.5s armSubagentsSummary) and end launch Turn
     await sendFrame([
       { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
@@ -2230,50 +2258,48 @@ describe("AcpServer Effect handler", () => {
       { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
     ])
     // No parent row.upserted settles the subagent — armSubagentsSummary settles it via listSubagents
-    // after 1.5s and arms wake grace (60ms), resolving the prompt cleanly.
-    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    // after 1.5s and arms wake grace (60ms), resolving the prompt cleanly. One adjust drives both
+    // timers: the wake pops the debounce sleep, its fiber arms the grace, and the same run pops it.
+    await adjust(1700)
+    expect(((await run(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
     expect(unsubscribed).toEqual(["ch_sum_end"])
   })
 
   test("defers child updates, subagent updates, and summaries while assistant text streams to avoid mid-word splits", async () => {
     let summaryCalls = 0
-    const { testServer, sendFrame, sendChildFrame, sessionUpdates } = makeBackgroundSubagentHarness({
-      subagentWakeGraceMs: 60,
-      listSubagents: () => {
-        summaryCalls += 1
-        return Effect.succeed({
-          revision: summaryCalls,
-          running: [
-            {
-              childSessionId: "ch_defer",
-              toolCallId: "call_defer",
-              subagentType: "Explore",
-              title: "Standards axis review",
-              status: "running"
-            }
-          ],
-          ended: {
-            total: 1,
-            items: [
+    const { testServer, sendFrame, sendChildFrame, sessionUpdates, run, adjust, runPrompt } =
+      await makeBackgroundSubagentHarness({
+        subagentWakeGraceMs: 60,
+        listSubagents: () => {
+          summaryCalls += 1
+          return Effect.succeed({
+            revision: summaryCalls,
+            running: [
               {
-                childSessionId: "ch_done",
-                toolCallId: "call_done",
+                childSessionId: "ch_defer",
+                toolCallId: "call_defer",
                 subagentType: "Explore",
-                title: "Spec axis review",
-                status: "success"
+                title: "Standards axis review",
+                status: "running"
               }
-            ]
-          }
-        })
-      }
-    })
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-defer" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "s-defer", prompt: [{ type: "text", text: "review" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+            ],
+            ended: {
+              total: 1,
+              items: [
+                {
+                  childSessionId: "ch_done",
+                  toolCallId: "call_done",
+                  subagentType: "Explore",
+                  title: "Spec axis review",
+                  status: "success"
+                }
+              ]
+            }
+          })
+        }
+      })
+    await run(testServer.handle("session/new", { sessionId: "s-defer" }))
+    const promptFiber = await runPrompt({ sessionId: "s-defer", prompt: [{ type: "text", text: "review" }] })
 
     // Spawn a background subagent (subscribes ch_defer + arms 1.5s armSubagentsSummary)
     await sendFrame([
@@ -2314,7 +2340,7 @@ describe("AcpServer Effect handler", () => {
         row: { rowId: 100, kind: "toolCall", toolCallId: "inner_1", name: "Read", status: "running" }
       }
     ])
-    await new Promise((r) => setTimeout(r, 450))
+    await adjust(450)
     // Second child update >400ms later coalesces with the first in pendingChildUpdates
     await sendChildFrame("ch_defer", [
       {
@@ -2338,8 +2364,8 @@ describe("AcpServer Effect handler", () => {
       }
     ])
 
-    // Wait past the 1.5s armSubagentsSummary timer while assistant is STILL streaming
-    await new Promise((r) => setTimeout(r, 1200))
+    // Cross the 1.5s armSubagentsSummary timer while assistant is STILL streaming
+    await adjust(1200)
     expect(summaryCalls).toBeGreaterThanOrEqual(1)
 
     // Remaining half of the split Thai word arrives
@@ -2433,21 +2459,15 @@ describe("AcpServer Effect handler", () => {
     expect(cardText).toContain("⏺ Read")
     expect(cardText).toContain("⏺ Grep")
     expect(cardText).toContain("⏺ Bash")
-    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    expect(((await run(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 
   test("holds turn open on same-batch Turn-end + Wake-Turn-start across multiple background subagents", async () => {
-    const { testServer, sendFrame, sessionUpdates } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-multiwake" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", {
-          sessionId: "s-multiwake",
-          prompt: [{ type: "text", text: "review all" }]
-        })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const { testServer, sendFrame, sessionUpdates, run, adjust, runPrompt } = await makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60
+    })
+    await run(testServer.handle("session/new", { sessionId: "s-multiwake" }))
+    const promptFiber = await runPrompt({ sessionId: "s-multiwake", prompt: [{ type: "text", text: "review all" }] })
 
     // Launch turn spawns 2 background subagents and ends
     await sendFrame([
@@ -2558,7 +2578,7 @@ describe("AcpServer Effect handler", () => {
         throw e
       }
     )
-    await new Promise((r) => setTimeout(r, 110))
+    await adjust(110)
     expect(earlyError).toBeUndefined()
     expect(earlyStop).toBeUndefined()
     expect(
@@ -2585,81 +2605,80 @@ describe("AcpServer Effect handler", () => {
 
   test("holds turn open when a wake Turn starts while deadStreamProbe.probeTurn is in flight", async () => {
     let probeCalls = 0
-    const slowProbe = {
-      probeTurn: () =>
-        Effect.promise(async () => {
-          probeCalls += 1
-          await new Promise((r) => setTimeout(r, probeCalls === 1 ? 50 : 5))
-          return undefined
-        })
-    } as unknown as DeadStreamProbe["Service"]
+    // Fully typed stub (#38 ride-along): interface drift breaks the build instead
+    // of silently returning undefined. The probe sleeps on the shared TestClock,
+    // so the "race" is deterministic — the probe stays parked until `adjust`.
+    const slowProbe: DeadStreamProbe["Service"] = {
+      probeTurn: () => {
+        probeCalls += 1
+        return Effect.as(Effect.sleep(probeCalls === 1 ? "50 millis" : "5 millis"), undefined)
+      }
+    }
 
-    const { testServer, sendFrame } = makeBackgroundSubagentHarness({
+    const { testServer, sendFrame, run, adjust, runPrompt } = await makeBackgroundSubagentHarness({
       subagentWakeGraceMs: 40,
       deadStreamProbe: slowProbe
     })
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-probe" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "s-probe", prompt: [{ type: "text", text: "check" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    await run(testServer.handle("session/new", { sessionId: "s-probe" }))
+    const promptFiber = await runPrompt({ sessionId: "s-probe", prompt: [{ type: "text", text: "check" }] })
 
-    // Initial Turn completes -> onTurnComplete starts awaiting slowProbe.probeTurn (50ms).
-    // Do NOT await sendFrame yet so we can inject the wake Turn while probeTurn is in flight.
+    // Initial Turn completes -> onTurnComplete parks INSIDE probeTurn's virtual
+    // 50ms sleep. Do NOT await sendFrame yet so the wake Turn can start first.
     const firstTurnDone = sendFrame([
       { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
       { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
     ])
-    // While probeTurn is still running (at ~15ms), a wake Turn starts!
-    await new Promise((r) => setTimeout(r, 15))
+    // While probeTurn is still parked (clock at ~15ms), a wake Turn starts!
+    await adjust(15)
     await sendFrame([
       { op: "state.updated", patch: { control: { phase: "running" } } },
       { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } }
     ])
+    // Fire the probe's sleep: it resumes, sees the active wake Turn, and holds.
+    await adjust(50)
     await firstTurnDone
-    // Wait past the 50ms probeTurn completion; prompt MUST stay open for the wake Turn
-    await new Promise((r) => setTimeout(r, 70))
+    // The prompt MUST have stayed open for the wake Turn — nothing may end it
+    // while the clock stands still.
+    expect(promptFiber.pollUnsafe()).toBeUndefined()
 
-    // Now finish the wake Turn cleanly
-    await sendFrame([
+    // Now finish the wake Turn cleanly; the retry probe parks INSIDE its 5ms
+    // virtual sleep, so this frame's promise only settles once `adjust` fires
+    // that sleep (real timers resolved it in 5ms before).
+    const lastFrame = sendFrame([
       { op: "row.appended", row: { rowId: 3, kind: "assistantText", text: "เสร็จสิ้นครับ", state: "complete" } },
       { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } },
       { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    await adjust(10)
+    await lastFrame
+    expect(((await run(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
     expect(probeCalls).toBeGreaterThanOrEqual(2)
   })
 
   test("a faulted turn drops the parked summary and buffered child updates instead of emitting mid-sentence garbage", async () => {
     let summaryCalls = 0
-    const { testServer, sendFrame, sendChildFrame, sessionUpdates, requireHandlers } = makeBackgroundSubagentHarness({
-      subagentWakeGraceMs: 60,
-      listSubagents: () => {
-        summaryCalls += 1
-        return Effect.succeed({
-          revision: summaryCalls,
-          running: [
-            {
-              childSessionId: "ch_fail",
-              toolCallId: "call_fail",
-              subagentType: "Explore",
-              title: "Failing batch",
-              status: "running"
-            }
-          ],
-          ended: { total: 0, items: [] }
-        })
-      }
-    })
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-faildrop" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "s-faildrop", prompt: [{ type: "text", text: "crash" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+    const { testServer, sendFrame, sendChildFrame, sessionUpdates, requireHandlers, run, adjust, runPrompt } =
+      await makeBackgroundSubagentHarness({
+        subagentWakeGraceMs: 60,
+        listSubagents: () => {
+          summaryCalls += 1
+          return Effect.succeed({
+            revision: summaryCalls,
+            running: [
+              {
+                childSessionId: "ch_fail",
+                toolCallId: "call_fail",
+                subagentType: "Explore",
+                title: "Failing batch",
+                status: "running"
+              }
+            ],
+            ended: { total: 0, items: [] }
+          })
+        }
+      })
+    await run(testServer.handle("session/new", { sessionId: "s-faildrop" }))
+    const promptFiber = await runPrompt({ sessionId: "s-faildrop", prompt: [{ type: "text", text: "crash" }] })
 
     // Subagent spawns, then a wake Turn streams text with a child update in flight
     await sendFrame([
@@ -2691,13 +2710,13 @@ describe("AcpServer Effect handler", () => {
     ])
 
     // The batch summary fires while still streaming -> parked in pendingSummaryText
-    await new Promise((r) => setTimeout(r, 1600))
+    await adjust(1600)
     expect(summaryCalls).toBeGreaterThanOrEqual(1)
 
     // Runtime faults mid-stream: failTurn must drop the parked summary (and the
     // still-streaming buffers), not emit a half sentence after the failure.
-    await Effect.runPromise(requireHandlers().onLifecycle({ state: "faulted", error: "daemon crashed" }))
-    const err = await Effect.runPromise(Effect.flip(Fiber.join(promptFiber)))
+    await run(requireHandlers().onLifecycle({ state: "faulted", error: "daemon crashed" }))
+    const err = await run(Effect.flip(Fiber.join(promptFiber)))
     expect(err._tag).toBe("AcpMethodError")
     expect(err.message).toContain("daemon crashed")
     const textOf = (u: AcpUpdate): string =>
@@ -2710,15 +2729,12 @@ describe("AcpServer Effect handler", () => {
     )
   })
 
-  test("defers a NEW subagent card (tool_call) while assistant text streams, flushing it on settle", async () => {
-    const { testServer, sendFrame, sessionUpdates } = makeBackgroundSubagentHarness({ subagentWakeGraceMs: 60 })
-    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-newcard" }))
-    const promptFiber = await Effect.runPromise(
-      Effect.forkDetach(
-        testServer.handle("session/prompt", { sessionId: "s-newcard", prompt: [{ type: "text", text: "review" }] })
-      )
-    )
-    await new Promise((r) => setTimeout(r, 20))
+  test("defers a NEW subagent card and the background Agent launch card while text streams, flushing them on settle (#35)", async () => {
+    const { testServer, sendFrame, sessionUpdates, run, adjust, runPrompt } = await makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60
+    })
+    await run(testServer.handle("session/new", { sessionId: "s-newcard" }))
+    const promptFiber = await runPrompt({ sessionId: "s-newcard", prompt: [{ type: "text", text: "review" }] })
 
     // Wake Turn streams text; mid-stream a SECOND background subagent spawns
     await sendFrame([
@@ -2742,16 +2758,22 @@ describe("AcpServer Effect handler", () => {
           backgrounded: true,
           workId: "w_new"
         }
-      }
+      },
+      // A foreground tool card in the same batch: NOT part of the deferred
+      // family — progress display stays live while the answer streams (#35).
+      { op: "row.appended", row: { rowId: 5, kind: "toolCall", toolCallId: "call_read", toolName: "Read" } }
     ])
 
-    // The new subagent card MUST NOT emit mid-sentence — it splits the
-    // client's assistant segment exactly like a mid-stream update would.
-    // (The Agent tool's own launch card, name "Agent", is not a subagent card.)
+    // The new subagent card AND the Agent tool's own launch card (name
+    // "Agent", the same unkeyed-emission class) MUST NOT emit mid-sentence —
+    // either closes the client's assistant segment and splits words.
     const midStream = sessionUpdates()
     expect(midStream.some((u) => u.name === "subagent" && u.toolCallId === "call_new")).toBe(false)
+    expect(midStream.some((u) => u.name === "Agent" && u.toolCallId === "call_new")).toBe(false)
+    // The foreground Read card went out live — the deferral boundary holds.
+    expect(midStream.some((u) => u.toolCallId === "call_read")).toBe(true)
 
-    // Text settles -> the deferred card flushes with its backgrounded metadata
+    // Text settles -> the deferred cards flush with their backgrounded metadata
     await sendFrame([
       { op: "row.upserted", row: { rowId: 2, kind: "assistantText", text: "กำลังสรุปครับ", state: "complete" } }
     ])
@@ -2783,6 +2805,7 @@ describe("AcpServer Effect handler", () => {
       { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } },
       { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    await adjust(100)
+    expect(((await run(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 })

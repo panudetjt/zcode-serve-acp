@@ -56,10 +56,11 @@ interface BridgeSession {
   /** Coalesces live subagent-card in-progress updates (full-state — dropping intermediates is safe). */
   readonly cardThrottle: SubagentCardThrottle
   /**
-   * Latest subagent-card updates (new cards and full-state updates) deferred
-   * while an assistant text row is actively streaming — emitting a tool_call /
-   * tool_call_update mid-sentence closes the Client's assistant segment and
-   * splits words across blocks.
+   * Latest subagent-card / background-launch-card updates (new cards and
+   * full-state updates) deferred while an assistant text row is actively
+   * streaming — emitting a tool_call / tool_call_update mid-sentence closes
+   * the Client's assistant segment and splits words across blocks (see
+   * splitsAssistantStream for the exact family).
    */
   readonly pendingChildUpdates: Map<string, AcpUpdate>
   /** Batch summary deferred while an assistant text row is actively streaming. */
@@ -668,6 +669,29 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* Ref.set(bridge.summaryFiber, Option.some(fiber))
     })
 
+  /**
+   * Whether an update closes the Client's assistant segment mid-word when
+   * emitted while an assistant text row streams (issue #35): every unkeyed
+   * emission does, so this covers subagent cards — and, like them, the
+   * background Agent/Task launch cards (`tool_call`, name "Agent"/"Task") and
+   * any tool card the daemon marked `_meta.backgrounded`. Foreground tool
+   * cards (Read/Bash/…) deliberately stay live: deferring everything is the
+   * consistent rule, but it holds legitimate progress display hostage until
+   * the text settles, so the deferral stays scoped to the background family.
+   */
+  const splitsAssistantStream = (update: AcpUpdate): boolean => {
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false
+    if (update.toolCallId === undefined) return false
+    if (update.name === "subagent" || update.name === "Agent" || update.name === "Task") return true
+    const meta = update._meta
+    return (
+      typeof meta === "object" &&
+      meta !== null &&
+      !Array.isArray(meta) &&
+      (meta as { backgrounded?: unknown }).backgrounded === true
+    )
+  }
+
   const onConversationFrame =
     (bridge: BridgeSession) =>
     (payload: unknown): Effect.Effect<void, PlatformError> =>
@@ -728,15 +752,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
         }
         const at = yield* Clock.currentTimeMillis
-        const deferSubagentUpdates = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
+        const deferWhileStreaming = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
         for (const update of emitUpdates) {
-          if (
-            deferSubagentUpdates &&
-            update.name === "subagent" &&
-            (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
-            update.toolCallId !== undefined
-          ) {
-            bridge.pendingChildUpdates.set(update.toolCallId, update)
+          const deferKey = deferWhileStreaming && splitsAssistantStream(update) ? update.toolCallId : undefined
+          if (deferKey !== undefined) {
+            bridge.pendingChildUpdates.set(deferKey, update)
             continue
           }
           if (!bridge.cardThrottle.shouldEmit(update, at)) {
