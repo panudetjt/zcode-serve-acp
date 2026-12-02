@@ -30,6 +30,17 @@ import type { SubagentsSnapshot } from "../serve/session.ts"
 /** Cap for the per-child activity text folded into a subagent card — a live tail, not an archive. */
 const CHILD_OUTPUT_CAP = 16_000
 
+/**
+ * Completed foreground turns an undelivered-subagent marker may survive before
+ * it is expired (#36). Tuned high on purpose: the premature-cutoff class PR #34
+ * fixed (dropping a marker while its wake Turn is still owed) costs a lost
+ * report, while the lingering-marker cost is only a bounded latency tail per
+ * turn end. With 2 the two-subagent sequential-wake flow could drop the second
+ * marker between its wake Turns; 3 covers the realistic chains (launch end +
+ * one wake per delivered subagent) before expiry.
+ */
+const UNDELIVERED_MARKER_TTL_TURNS = 3
+
 export interface ToolCallContentItem {
   type: "content" | "diff" | "terminal"
   content?: { type: string; text?: string }
@@ -354,8 +365,34 @@ export class FrameTranslator {
   // namespaces by necessity: the toolCallId once a row/RPC bound one, else the
   // raw workId / childSessionId — the subagent-row path re-keys entries onto
   // the toolCallId when it arrives. (deliveredSubagentTools is toolCallIds only.)
-  private undeliveredSubagentKeys = new Set<string>()
+  // The value is the foreground-turn-completion epoch the marker was armed at
+  // (issue #36): a marker that survives UNDELIVERED_MARKER_TTL_TURNS completed
+  // foreground turns without a delivering toolCall upsert can no longer be
+  // "owed" — it would otherwise hold the 5s wake grace at every turn end
+  // forever — and is expired.
+  private undeliveredSubagentKeys = new Map<string, number>()
   private foregroundTurnActive = false
+  /**
+   * Completed-foreground-turn epoch (#36) — bumped by completeForegroundTurn.
+   * startTurn resets it: the Bridge's own prompt owns the stream from there.
+   */
+  private foregroundTurnCompletions = 0
+  /**
+   * A wake Turn — a foreground turn that opened with no user prompt — is open,
+   * so `applyBackgroundTaskNotification` deliveries are expected (issue #37).
+   * The daemon's frame batching is an observed timing, not a wire contract:
+   * the wake turnHeader and the delivering toolCall upserts can arrive in
+   * SEPARATE frames, so per-batch `batchStartsTurn` marking missed split
+   * frames and the marker lingered (the same 5s tail as #36). Decided once per
+   * turn-opening batch in the fold pre-scan (a batch that opens a turn latches
+   * unless it also carries userInput), it then persists across the turn's
+   * frames — including the fast same-batch completion→next-wake transition —
+   * until the next turn-opening batch re-decides it. A delivery is marked
+   * whenever this is set, regardless of which frame carries the upsert.
+   */
+  private wakeTurnOpen = false
+  /** Guards the #36 epoch bump: terminal markers often arrive in pairs (turnHeader + control phase) — one fold is one completion. */
+  private completedThisFold = false
 
   constructor(private readonly log: (...parts: unknown[]) => void) {}
 
@@ -379,6 +416,30 @@ export class FrameTranslator {
     this.deliveredSubagentTools.clear()
     this.undeliveredSubagentKeys.clear()
     this.foregroundTurnActive = true
+    this.foregroundTurnCompletions = 0
+    this.wakeTurnOpen = false
+  }
+
+  /**
+   * A foreground turn (user prompt or wake) completed: advance the #36 epoch
+   * and expire markers that have outlived their TTL. The wake-delivery latch
+   * is deliberately NOT touched here — the fast same-batch completion→wake
+   * transition delivers through the latch of the batch's own pre-scan decision,
+   * and the next turn-opening batch re-decides it anyway (#37).
+   */
+  private completeForegroundTurn(): void {
+    this.foregroundTurnActive = false
+    if (this.completedThisFold) return
+    this.completedThisFold = true
+    this.foregroundTurnCompletions += 1
+    for (const [key, armedAt] of this.undeliveredSubagentKeys) {
+      if (this.foregroundTurnCompletions - armedAt >= UNDELIVERED_MARKER_TTL_TURNS) {
+        this.undeliveredSubagentKeys.delete(key)
+        this.log(
+          `[translate] expired undelivered subagent marker ${key} after ${UNDELIVERED_MARKER_TTL_TURNS} completed foreground turns without a delivery (#36)`
+        )
+      }
+    }
   }
 
   /** Emit every deferred reasoning suffix as one thought chunk per row, in arrival order. */
@@ -441,6 +502,15 @@ export class FrameTranslator {
     return this.undeliveredSubagentKeys.size > 0
   }
 
+  /**
+   * Whether a wake Turn (daemon-initiated, no user prompt) is open and
+   * `applyBackgroundTaskNotification` deliveries are expected — see #37.
+   * Exposed for tests.
+   */
+  isWakeTurnOpen(): boolean {
+    return this.wakeTurnOpen
+  }
+
   private hasRunningSubagentForTool(toolCallId: string): boolean {
     for (const entry of this.runningSubagentRows.values()) {
       if (entry.toolCallId === toolCallId) return true
@@ -495,7 +565,7 @@ export class FrameTranslator {
           !this.deliveredSubagentTools.has(key) &&
           (deliveredInBatch === undefined || !deliveredInBatch.has(key))
         ) {
-          this.undeliveredSubagentKeys.add(key)
+          this.undeliveredSubagentKeys.set(key, this.foregroundTurnCompletions)
         }
       }
     }
@@ -666,7 +736,7 @@ export class FrameTranslator {
       }
     }
     if (settledBackground && !this.deliveredSubagentTools.has(toolCallId)) {
-      this.undeliveredSubagentKeys.add(toolCallId)
+      this.undeliveredSubagentKeys.set(toolCallId, this.foregroundTurnCompletions)
     }
     return true
   }
@@ -699,6 +769,7 @@ export class FrameTranslator {
 
   /** Fold one daemon frame payload; returns ACP updates + turn lifecycle flags. */
   fold(payload: unknown): FoldResult {
+    this.completedThisFold = false
     let turnComplete = false
     let assistantSettled = false
     let turnFailed = false
@@ -755,7 +826,10 @@ export class FrameTranslator {
     // Pre-register row kinds from all deltas in this batch, and note whether
     // this batch opens a foreground Turn (e.g. a background-result wake Turn
     // that delivers `<task-notification>` via applyBackgroundTaskNotification
-    // in the same delta batch as turnHeader state="running").
+    // in the same delta batch as turnHeader state="running"). The scan runs to
+    // completion first so the turn-open handling below can trust `sawUserInput`
+    // regardless of where the userInput row sits in the batch — that flag is
+    // what keeps a user prompt from ever arming the wake-delivery latch (#37).
     let batchStartsTurn = false
     let sawUserInput = false
     const deliveredInBatch = new Set<string>()
@@ -779,6 +853,17 @@ export class FrameTranslator {
         if (row.kind === "userInput") sawUserInput = true
       }
     }
+    if (sawUserInput) {
+      // A user prompt owns the stream — its Turn never latches, and a stale
+      // latch from a superseded Turn must not survive it.
+      this.wakeTurnOpen = false
+    } else if (batchStartsTurn) {
+      // A turn opens with no user input: the wake Turn that delivers queued
+      // background results (#37). The latch outlives this batch so delivery
+      // marking survives frame splits — unlike the per-batch batchStartsTurn
+      // it replaces — and the next turn-opening batch re-decides it.
+      this.wakeTurnOpen = true
+    }
 
     for (const delta of deltas) {
       const op = str(rec(delta), "op")
@@ -801,7 +886,7 @@ export class FrameTranslator {
           this.turnPhase = undefined
           this.activeWorksCount = 0
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
           errorMessage = str(lastError, "message") ?? `Daemon error: ${str(lastError, "code") ?? "?"}`
         }
 
@@ -831,7 +916,7 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
           } else if (phase === "completedInterrupted") {
             this.assistantStreamRowId = undefined
             this.flushPendingThought(updates)
@@ -841,7 +926,7 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
           } else if (phase === "error") {
             this.assistantStreamRowId = undefined
             this.flushPendingThought(updates)
@@ -851,7 +936,7 @@ export class FrameTranslator {
             this.turnHeaderState = undefined
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
-            this.foregroundTurnActive = false
+            this.completeForegroundTurn()
             errorMessage =
               (control !== undefined ? str(recAt(control, "lastError"), "message") : undefined) ??
               "Turn execution failed in daemon"
@@ -869,7 +954,7 @@ export class FrameTranslator {
           this.turnPhase = undefined
           this.turnHeaderState = undefined
           this.activeWorksCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         }
 
         if (patch.usage !== undefined) {
@@ -994,7 +1079,7 @@ export class FrameTranslator {
           turnFailed = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
           errorMessage = str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
         } else if (state.includes("interrupt") || state.includes("cancel")) {
           this.assistantStreamRowId = undefined
@@ -1003,14 +1088,14 @@ export class FrameTranslator {
           turnCancelled = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         } else if (state.includes("complete") || state.includes("success") || state.includes("done")) {
           this.assistantStreamRowId = undefined
           this.flushPendingThought(updates)
           turnComplete = true
           this.turnPhase = undefined
           this.pendingInteractionsCount = 0
-          this.foregroundTurnActive = false
+          this.completeForegroundTurn()
         } else if (state.includes("running") || state.includes("start")) {
           supersedeTerminalFlags()
           this.turnHeaderState = "running"
@@ -1125,9 +1210,14 @@ export class FrameTranslator {
           if (key === undefined || key === "") continue
           this.workToTool.set(key, toolCallId)
           // Re-key a pending undelivered marker onto the now-known toolCallId so
-          // delivery matching (deliveredSubagentTools) can see it.
-          if (this.undeliveredSubagentKeys.delete(key) && !this.deliveredSubagentTools.has(toolCallId)) {
-            this.undeliveredSubagentKeys.add(toolCallId)
+          // delivery matching (deliveredSubagentTools) can see it. The #36 epoch
+          // travels with it — re-keying must not reset the TTL clock.
+          const armedAt = this.undeliveredSubagentKeys.get(key)
+          if (armedAt !== undefined) {
+            this.undeliveredSubagentKeys.delete(key)
+            if (!this.deliveredSubagentTools.has(toolCallId)) {
+              this.undeliveredSubagentKeys.set(toolCallId, armedAt)
+            }
           }
         }
 
@@ -1154,7 +1244,7 @@ export class FrameTranslator {
           if (settledWorkId !== undefined) this.runningBackgroundSubagentWorks.delete(settledWorkId)
           if (backgrounded && prevRunningEntry !== undefined) {
             if (!this.deliveredSubagentTools.has(toolCallId) && !deliveredInBatch.has(toolCallId) && !batchStartsTurn) {
-              this.undeliveredSubagentKeys.add(toolCallId)
+              this.undeliveredSubagentKeys.set(toolCallId, this.foregroundTurnCompletions)
             } else {
               this.undeliveredSubagentKeys.delete(toolCallId)
             }
@@ -1361,11 +1451,14 @@ export class FrameTranslator {
             this.undeliveredSubagentKeys.has(resolvedToolCallId) ||
             this.backgroundedSubagentKeys.has(resolvedToolCallId))
         if (resolvedToolCallId !== undefined && isTrackedBackgroundSubagent) {
-          if (batchStartsTurn) {
-            // Wake Turn's applyBackgroundTaskNotification delivered this
-            // subagent's result; record it so the upcoming SubagentStopped row
-            // does not think another wake Turn is still pending, while leaving
-            // any OTHER finished subagents queued in undeliveredSubagentTools.
+          if (this.wakeTurnOpen) {
+            // A wake Turn is open (issue #37): this upsert delivers the
+            // subagent's result, whichever frame of that Turn carries it — the
+            // per-batch batchStartsTurn assumption missed split frames and left
+            // the marker lingering. Recorded so the upcoming SubagentStopped
+            // row does not think another wake Turn is still pending, while
+            // leaving any OTHER finished subagents queued in
+            // undeliveredSubagentKeys.
             deliveredInBatch.add(resolvedToolCallId)
             this.deliveredSubagentTools.add(resolvedToolCallId)
             this.undeliveredSubagentKeys.delete(resolvedToolCallId)

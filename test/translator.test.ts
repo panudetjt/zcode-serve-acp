@@ -2072,6 +2072,202 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
     })
 
+    it("marks wake delivery when the turnHeader and the delivering upsert land in SEPARATE frames (#37)", () => {
+      const translator = new FrameTranslator(() => {})
+      translator.startTurn()
+
+      // Launch turn spawns one background subagent and ends
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: { rowId: 2, kind: "toolCall", toolCallId: "call_split", toolName: "Agent", status: "running" }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_split",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "child_s",
+                backgrounded: true,
+                workId: "w_split"
+              }
+            },
+            { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+
+      // Subagent finishes before its wake Turn → marker armed
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_split",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "child_s",
+                backgrounded: true,
+                workId: "w_split"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // Frame A: the wake Turn opens ALONE (network batching split the daemon's
+      // frames). The old per-batch batchStartsTurn marking only matched
+      // same-batch deliveries — this latch decision is what the rest rides on.
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+      expect(translator.isWakeTurnOpen()).toBe(true)
+
+      // Frame B: the applyBackgroundTaskNotification upsert arrives in a LATER
+      // frame than the wake header — must still mark delivered.
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 2,
+                kind: "toolCall",
+                toolCallId: "call_split",
+                toolName: "Agent",
+                status: "completed",
+                output: { text: "Full report" }
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+
+      // The latch survives the turn's frames — but a user prompt ends the wake
+      // window.
+      expect(translator.isWakeTurnOpen()).toBe(true)
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 20, kind: "userInput", text: "next" } },
+            { op: "row.appended", row: { rowId: 21, kind: "turnHeader", state: "running" } }
+          ]
+        }
+      })
+      expect(translator.isWakeTurnOpen()).toBe(false)
+    })
+
+    it("expires an undelivered marker after TTL foreground-turn completions (#36)", () => {
+      const translator = new FrameTranslator(() => {})
+      translator.startTurn()
+
+      // Launch turn spawns one background subagent and ends (completion 1)
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: { rowId: 2, kind: "toolCall", toolCallId: "call_ttl", toolName: "Agent", status: "running" }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_ttl",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "child_t",
+                backgrounded: true,
+                workId: "w_ttl"
+              }
+            },
+            { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+
+      // Subagent finishes with no wake in sight (the daemon will surface the
+      // notification as text only) → marker armed
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 3,
+                kind: "subagent",
+                parentToolCallId: "call_ttl",
+                subagentType: "Explore",
+                status: "completed",
+                childSessionId: "child_t",
+                backgrounded: true,
+                workId: "w_ttl"
+              }
+            }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // A text-only wake turn opens and completes without any toolCall upsert:
+      // the marker survives (still possibly owed), paying its bounded grace.
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: { rowId: 11, kind: "assistantText", text: "notification text, no upsert", state: "complete" }
+            },
+            { op: "row.upserted", row: { rowId: 10, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+
+      // UNDELIVERED_MARKER_TTL_TURNS is 3 and the marker is one completion old:
+      // consecutive wake Turns (no user prompt — a fresh prompt would clear the
+      // queue through the stale gate) keep it through the first one; the second
+      // completion reaches age 3 and expires it at that fold's completion.
+      const wakeTurn = (firstRowId: number): unknown => ({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: firstRowId, kind: "turnHeader", state: "running" } },
+            { op: "row.upserted", row: { rowId: firstRowId, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+      translator.fold(wakeTurn(20))
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
+      translator.fold(wakeTurn(30))
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+    })
+
     it("reopens a settled child subscription when a subagent is resumed via SendMessage", () => {
       const translator = new FrameTranslator(() => {})
       translator.startTurn()
