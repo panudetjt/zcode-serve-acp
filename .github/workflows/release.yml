@@ -1,11 +1,11 @@
 name: Release
 
-# Attach release assets to the draft release that `mise run release` creates.
-# The script pushes the tag first and creates the draft after its local
+# Attach release assets to the GitHub release that `mise run release` publishes.
+# The script pushes the tag first and publishes the release after its local
 # compile, so this workflow (started by the tag push) runs the same gates as
-# ci.yml, cross-compiles the release targets from the tag, waits for the draft to
-# appear, and uploads the assets (linux-x64 only for now — the target
-# actually used here). workflow_dispatch lets a maintainer rebuild
+# ci.yml, cross-compiles the release targets from the tag, waits for the
+# release to appear, and uploads the assets (linux-x64 only for now — the
+# target actually used here). workflow_dispatch lets a maintainer rebuild
 # and re-attach assets for an existing tag — dispatch on the tag ref.
 
 on:
@@ -58,9 +58,11 @@ jobs:
           chmod 755 dist/zcode-serve-acp-linux-x64
           (cd dist && sha256sum zcode-serve-acp-* > SHA256SUMS)
 
-      # The draft is created by `mise run release` seconds-to-minutes after the
-      # tag push (it compiles locally first); the gates above cover that window.
-      - name: Wait for the draft release
+      # The release is published by `mise run release` seconds-to-minutes after
+      # the tag push (it compiles locally first); the gates above cover that
+      # window. Until this step uploads the assets, the published release
+      # carries notes only.
+      - name: Wait for the release
         run: |
           for _ in $(seq 1 60); do
             if gh release view "$TAG" --json id > /dev/null 2>&1; then
@@ -69,8 +71,8 @@ jobs:
             fi
             sleep 5
           done
-          echo "release $TAG not found after 5 minutes — did 'mise run release' create the draft?" >&2
+          echo "release $TAG not found after 5 minutes — did 'mise run release' publish it?" >&2
           exit 1
 
-      - name: Attach binaries and checksums to the draft release
+      - name: Attach binaries and checksums to the release
         run: gh release upload "$TAG" dist/zcode-serve-acp-* dist/SHA256SUMS --clobber

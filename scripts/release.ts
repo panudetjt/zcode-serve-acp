@@ -19,11 +19,12 @@
  *      `dist/zcode-serve-acp-<os>-<arch>` (windows target: `.exe`; default
  *      target: bun-linux-x64) — a local pre-publish sanity build; the assets
  *      shipped on the release come from CI,
- *   6. creates a DRAFT GitHub release with the section plus a Contributors
- *      summary and a compare link — the release CI (tag-push trigger in
- *      .github/workflows/release.yml) then runs the gates, cross-compiles
- *      every target from the tag, and attaches binaries + SHA256SUMS to the
- *      draft; the maintainer reviews and publishes.
+ *   6. creates the GitHub release published (no draft) with the section plus
+ *      a Contributors summary and a compare link — the release CI (tag-push
+ *      trigger in .github/workflows/release.yml) then runs the gates,
+ *      cross-compiles every target from the tag, and attaches binaries +
+ *      SHA256SUMS; the release is live the moment this returns (assets land
+ *      minutes later).
  *
  * `--dry-run` prints the plan and the full release body without touching
  * anything (no gates, no gh, no commit/tag/push/install) — usable from any
@@ -503,10 +504,10 @@ export function runRelease(options: ReleaseOptions, deps: ReleaseDeps): number {
 
   const notesPath = path.join(deps.tmpDir(), `release-body-${tag}.md`)
   deps.writeTextFile(notesPath, body)
-  const create = deps.run("gh", ["release", "create", tag, "--draft", "--title", tag, "--notes-file", notesPath])
+  const create = deps.run("gh", ["release", "create", tag, "--title", tag, "--notes-file", notesPath])
   ensure(create.code === 0, `gh release create failed: ${create.err.trim()}`)
-  deps.log(`draft release created: ${create.out.trim()}`)
-  deps.log("review the draft on GitHub and publish when ready")
+  deps.log(`release published: ${create.out.trim()}`)
+  deps.log("the release CI is compiling the targets and attaching the binaries")
   return 0
 }
 

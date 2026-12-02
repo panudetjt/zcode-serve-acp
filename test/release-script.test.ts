@@ -505,7 +505,7 @@ describe("assetName", () => {
 // --- the release flow ---------------------------------------------------------
 
 describe("runRelease (full path)", () => {
-  test("gates, writes, commit, tag, push, compile, draft release — in order", () => {
+  test("gates, writes, commit, tag, push, compile, publish release — in order", () => {
     const fake = makeDeps({ ghLogins: GH_LOGINS })
     const exit = runRelease(MINOR, fake.deps)
 
@@ -537,9 +537,10 @@ describe("runRelease (full path)", () => {
     expect(notes?.content).toContain("**Contributors**: @panudetjt, @ada")
     expect(notes?.content).toContain("**Full Changelog**: https://github.com/panudetjt/zcode-serve-acp/compare/")
     const releaseCall = fake.ghCalls.find((args) => args[0] === "release") ?? []
-    expect(releaseCall.slice(0, 6)).toEqual(["release", "create", "v0.4.0", "--draft", "--title", "v0.4.0"])
-    expect(releaseCall.slice(6)).toEqual(["--notes-file", "/tmp-fake/release-body-v0.4.0.md"])
-    expect(fake.logs.join("\n")).toContain("draft release created")
+    expect(releaseCall.slice(0, 5)).toEqual(["release", "create", "v0.4.0", "--title", "v0.4.0"])
+    expect(releaseCall).not.toContain("--draft") // publishes immediately — no draft review step
+    expect(releaseCall.slice(5)).toEqual(["--notes-file", "/tmp-fake/release-body-v0.4.0.md"])
+    expect(fake.logs.join("\n")).toContain("release published")
 
     const at = (prefix: string) => fake.events.findIndex((e) => e.startsWith(prefix))
     const gatesAt = at("mise run check")
