@@ -1638,7 +1638,16 @@ describe("AcpServer Effect handler", () => {
       Effect.runPromise(requireHandlers().onChildFrame(childId, { payload: { kind: "deltas", deltas } }))
     const sessionUpdates = (): AcpUpdate[] =>
       notifications.filter((n) => n.method === "session/update").map((n) => (n.params as { update: AcpUpdate }).update)
-    return { testServer, notifications, subscribed, unsubscribed, sendFrame, sendChildFrame, sessionUpdates }
+    return {
+      testServer,
+      notifications,
+      subscribed,
+      unsubscribed,
+      sendFrame,
+      sendChildFrame,
+      sessionUpdates,
+      requireHandlers
+    }
   }
 
   test("background subagents: keeps session/prompt open through child streaming and wake Turn(s) without leaking launch ACK", async () => {
@@ -2351,6 +2360,9 @@ describe("AcpServer Effect handler", () => {
     expect(
       between.every((u) => u.sessionUpdate === "agent_message_chunk" && !textOf(u).startsWith("Subagents —"))
     ).toBe(true)
+    // Nothing but assistant text may reach the client while the answer streams —
+    // the deferred subagent cards must not have leaked out early either.
+    expect(whileStreaming.slice(0, secondChunkIdx + 1).some((u) => u.sessionUpdate === "tool_call_update")).toBe(false)
 
     // Assistant settles while background subagent is still running -> deferred updates & summary flush now
     await sendFrame([
@@ -2372,7 +2384,9 @@ describe("AcpServer Effect handler", () => {
     )
     expect(summaryChunk !== undefined ? textOf(summaryChunk) : "").toContain("  \n")
 
-    // Second brief assistant step settles <400ms after the prior flush -> deferred child update coalesces
+    // Second brief assistant step settles <400ms after the prior flush -> its
+    // deferred child-card update flushes on settle (a first emission of the
+    // card passes the throttle; only same-card bursts coalesce)
     await sendFrame([
       { op: "row.appended", row: { rowId: 12, kind: "assistantText", text: "ต่อครับ", state: "streaming" } }
     ])
@@ -2408,6 +2422,17 @@ describe("AcpServer Effect handler", () => {
       { op: "row.upserted", row: { rowId: 10, kind: "turnHeader", state: "completedSuccess" } },
       { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
     ])
+    // The child frames' activity accumulated across the defer window rides the
+    // card update — nothing the child streamed while the answer was streaming
+    // was lost (child frames surface as the parent card's full-state update).
+    const cardWithChildOutput = sessionUpdates().find(
+      (u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "call_defer" && u.rawOutput !== undefined
+    )
+    expect(cardWithChildOutput).toBeDefined()
+    const cardText = JSON.stringify(cardWithChildOutput?.rawOutput)
+    expect(cardText).toContain("⏺ Read")
+    expect(cardText).toContain("⏺ Grep")
+    expect(cardText).toContain("⏺ Bash")
     expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 
@@ -2518,8 +2543,24 @@ describe("AcpServer Effect handler", () => {
       }
     ])
 
-    // Must NOT settle prematurely during > grace wait while Wake 3 is active
+    // Must NOT settle prematurely during > grace wait while Wake 3 is active —
+    // a premature end_turn here resolves the prompt before Wake 3 even streams,
+    // which the final stopReason assertion alone could not distinguish.
+    let earlyStop: string | undefined
+    let earlyError: unknown
+    const settled = Effect.runPromise(Fiber.join(promptFiber)).then(
+      (r) => {
+        earlyStop = (r as { stopReason: string }).stopReason
+        return r
+      },
+      (e) => {
+        earlyError = e
+        throw e
+      }
+    )
     await new Promise((r) => setTimeout(r, 110))
+    expect(earlyError).toBeUndefined()
+    expect(earlyStop).toBeUndefined()
     expect(
       sessionUpdates().some(
         (u) =>
@@ -2539,7 +2580,7 @@ describe("AcpServer Effect handler", () => {
       { op: "row.upserted", row: { rowId: 30, kind: "turnHeader", state: "completedSuccess" } },
       { op: "state.updated", patch: { control: { phase: "completedSuccess" } } }
     ])
-    expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+    expect(((await settled) as { stopReason: string }).stopReason).toBe("end_turn")
   })
 
   test("holds turn open when a wake Turn starts while deadStreamProbe.probeTurn is in flight", async () => {
@@ -2589,5 +2630,83 @@ describe("AcpServer Effect handler", () => {
     ])
     expect(((await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
     expect(probeCalls).toBeGreaterThanOrEqual(2)
+  })
+
+  test("a faulted turn drops the parked summary and buffered child updates instead of emitting mid-sentence garbage", async () => {
+    let summaryCalls = 0
+    const { testServer, sendFrame, sendChildFrame, sessionUpdates, requireHandlers } = makeBackgroundSubagentHarness({
+      subagentWakeGraceMs: 60,
+      listSubagents: () => {
+        summaryCalls += 1
+        return Effect.succeed({
+          revision: summaryCalls,
+          running: [
+            {
+              childSessionId: "ch_fail",
+              toolCallId: "call_fail",
+              subagentType: "Explore",
+              title: "Failing batch",
+              status: "running"
+            }
+          ],
+          ended: { total: 0, items: [] }
+        })
+      }
+    })
+    await Effect.runPromise(testServer.handle("session/new", { sessionId: "s-faildrop" }))
+    const promptFiber = await Effect.runPromise(
+      Effect.forkDetach(
+        testServer.handle("session/prompt", { sessionId: "s-faildrop", prompt: [{ type: "text", text: "crash" }] })
+      )
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Subagent spawns, then a wake Turn streams text with a child update in flight
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 2, kind: "toolCall", toolCallId: "call_fail", name: "Agent", status: "running" }
+      },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 3,
+          kind: "subagent",
+          parentToolCallId: "call_fail",
+          subagentType: "Explore",
+          status: "running",
+          childSessionId: "ch_fail",
+          backgrounded: true,
+          workId: "w_fail"
+        }
+      },
+      { op: "row.appended", row: { rowId: 4, kind: "assistantText", text: "กำลังตรวจ", state: "streaming" } }
+    ])
+    await sendChildFrame("ch_fail", [
+      {
+        op: "row.appended",
+        row: { rowId: 100, kind: "toolCall", toolCallId: "inner_fail", name: "Read", status: "running" }
+      }
+    ])
+
+    // The batch summary fires while still streaming -> parked in pendingSummaryText
+    await new Promise((r) => setTimeout(r, 1600))
+    expect(summaryCalls).toBeGreaterThanOrEqual(1)
+
+    // Runtime faults mid-stream: failTurn must drop the parked summary (and the
+    // still-streaming buffers), not emit a half sentence after the failure.
+    await Effect.runPromise(requireHandlers().onLifecycle({ state: "faulted", error: "daemon crashed" }))
+    const err = await Effect.runPromise(Effect.flip(Fiber.join(promptFiber)))
+    expect(err._tag).toBe("AcpMethodError")
+    expect(err.message).toContain("daemon crashed")
+    const textOf = (u: AcpUpdate): string =>
+      u.content !== undefined && !Array.isArray(u.content) ? (u.content.text ?? "") : ""
+    expect(
+      sessionUpdates().some((u) => u.sessionUpdate === "agent_message_chunk" && textOf(u).startsWith("Subagents —"))
+    ).toBe(false)
+    expect(
+      sessionUpdates().some((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "inner_fail")
+    ).toBe(false)
   })
 })
