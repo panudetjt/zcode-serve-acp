@@ -573,6 +573,7 @@ describe("ServeSession lifecycle and operations", () => {
           Log.of({
             debug: () => Effect.void,
             debugSync: () => undefined,
+            warnSync: (...parts) => void warnings.push(parts.map(String).join(" ")),
             warn: (...parts) => Effect.sync(() => void warnings.push(parts.map(String).join(" ")))
           })
         )

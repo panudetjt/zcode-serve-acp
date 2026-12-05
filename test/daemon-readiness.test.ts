@@ -107,6 +107,7 @@ describe("Daemon readiness loop (fake clock)", () => {
         debugSync: (...parts) => {
           debugCalls.push(parts.map(String).join(" "))
         },
+        warnSync: () => {},
         debug: (...parts) =>
           Effect.sync(() => {
             debugCalls.push(parts.map(String).join(" "))

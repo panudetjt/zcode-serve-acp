@@ -3,6 +3,7 @@ import {
   appendFileSync,
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -283,6 +284,7 @@ describe("install.sh", () => {
     const dest = path.join(dir, "zcode-serve-acp")
     const backups = path.join(dir, "backups")
     const binDir = path.join(dir, "bin")
+    const relayDest = path.join(dir, "win-shared", "mcp-stdio-relay.mjs")
     mkdirSync(binDir, { recursive: true })
     writeFileSync(dest, "old-binary")
 
@@ -299,7 +301,10 @@ chmod +x "$OUTFILE"
     chmodSync(mise, 0o755)
 
     const result = runEnv(["--dest", dest], {
-      PATH: `${binDir}:${process.env.PATH ?? ""}`
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      // Point the relay copy into the scratch dir — the default destination
+      // is a real Windows path this runner must not write to in tests.
+      ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT: relayDest
     })
     expect(result.code).toBe(0)
     expect(readFileSync(dest, "utf8")).toBe("fake-binary")
@@ -308,6 +313,25 @@ chmod +x "$OUTFILE"
     expect(readFileSync(path.join(backups, saved[0]!), "utf8")).toBe("old-binary")
     expect(result.out).toContain("backup ->")
     expect(result.out).toContain("installed ->")
+    expect(result.out).toContain("relay script ->")
+    expect(readFileSync(relayDest, "utf8")).toBe(readFileSync(path.join(repo, "assets", "mcp-stdio-relay.mjs"), "utf8"))
+  })
+
+  test("restore mode leaves the relay script alone", () => {
+    const dir = scratch()
+    const dest = path.join(dir, "zcode-serve-acp")
+    const backups = path.join(dir, "backups")
+    const relayDest = path.join(dir, "win-shared", "mcp-stdio-relay.mjs")
+    mkdirSync(backups, { recursive: true })
+    writeFileSync(dest, "current")
+    writeFileSync(path.join(backups, OLD), "restored")
+
+    const result = runEnv(["--restore", OLD, "--dest", dest], {
+      ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT: relayDest
+    })
+    expect(result.code).toBe(0)
+    expect(existsSync(relayDest)).toBe(false)
+    expect(result.out).not.toContain("relay script ->")
   })
 
   test("--verify runs smoke through bun with the installed path", () => {

@@ -19,7 +19,8 @@ import type { AcpUpdate } from "../src/translate/translator.ts"
 const mockLog: Log["Service"] = {
   debug: () => Effect.void,
   warn: () => Effect.void,
-  debugSync: () => {}
+  debugSync: () => {},
+  warnSync: () => {}
 }
 
 const activeTestRuntimes: Array<ManagedRuntime.ManagedRuntime<TestClock.TestClock, never>> = []

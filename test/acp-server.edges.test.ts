@@ -31,6 +31,7 @@ const captureLog = (capture: CapturedLog): Log["Service"] => {
   }
   return {
     debugSync,
+    warnSync: (...parts) => capture.warnCalls.push(parts.map(String).join(" ")),
     debug: (...parts) => Effect.sync(() => debugSync(...parts)),
     warn: (...parts) =>
       Effect.sync(() => {
@@ -681,7 +682,8 @@ describe("AcpServer edge branches", () => {
         Effect.provideService(Log, {
           debug: () => Effect.void,
           warn: () => Effect.void,
-          debugSync: () => {}
+          debugSync: () => {},
+          warnSync: () => {}
         }),
         Effect.provideService(FileSystem, {
           readFileString: () => Effect.fail(new Error("ENOENT"))

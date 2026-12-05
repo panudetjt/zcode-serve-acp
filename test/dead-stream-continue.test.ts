@@ -16,7 +16,8 @@ import { ServeSessionFactory, type AvailableModel, type ServeSession } from "../
 const mockLog: Log["Service"] = {
   debug: () => Effect.void,
   warn: () => Effect.void,
-  debugSync: () => {}
+  debugSync: () => {},
+  warnSync: () => {}
 }
 
 const sampleModels: AvailableModel[] = [

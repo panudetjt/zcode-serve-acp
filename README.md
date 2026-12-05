@@ -70,6 +70,24 @@ POSIX path. WSL is detected from `WSL_DISTRO_NAME`, with the WSL kernel as the
 fallback for ssh/systemd launches. A client that asks for ACP v1 receives
 `protocolVersion: 1`; a v2 client receives `2`.
 
+### Loopback HTTP MCP servers ride a stdio relay
+
+Under WSL2 NAT the daemon cannot reach an MCP server the client bound to the
+Windows host's loopback — `http://127.0.0.1:<port>/mcp` — because `127.0.0.1`
+in the distro names the distro, not Windows. When the client sends such a
+server in `session/new`, the Bridge rewrites it to a stdio server: Windows
+`node.exe` (via WSL→Windows interop, the same boundary wsl.exe itself
+crosses) runs `assets/mcp-stdio-relay.mjs`, the daemon drives it over stdio,
+and the relay POSTs to the original URL from the Windows side, where
+`127.0.0.1` is the client's server. Config rides on argv because env does not
+cross the WSL→Windows boundary without WSLENV. `scripts/install.sh` copies
+the relay to the OpenBot shared folder (`/mnt/c/Users/<user>/OpenBot/Shared/
+zcode-serve-acp/`); remote http/sse servers pass through untouched, and when
+the relay is missing (no Windows node.exe or no script) the server stays
+http/sse with a warning on stderr. Note: the per-session bearer token is
+visible in the relay's argv to other local processes — accepted for this
+single-machine setup.
+
 ## Requirements
 
 - ZCode CLI ≥ 0.17.1 with server runtime (`~/.zcode/server/bin/zcode`) and `zcode login` done once
@@ -85,3 +103,5 @@ initialize · session/new (models from daemon) · session/prompt (streaming `ses
 - `ZCODE_SERVE_BIN` — zcode launcher override (default: `~/.zcode/server/bin/zcode`, then PATH)
 - `ZCODE_SERVE_ACP_DEBUG=1` — verbose logs on stderr
 - `ZCODE_SERVE_ACP_DUMP=1` — dump first conversation frames (protocol debugging)
+- `ZCODE_SERVE_ACP_HTTP2STDIO_NODE` — Windows node.exe used to run the loopback MCP relay (default: `/mnt/c/Program Files/nodejs/node.exe`)
+- `ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT` — relay script path (default: the `scripts/install.sh` copy in the OpenBot shared folder; install.sh also uses this to pick its destination)

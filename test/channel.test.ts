@@ -484,6 +484,7 @@ describe("dispatchFrame edge branches", () => {
       debugSync: (...parts: unknown[]) => {
         captured.push(parts.map((x) => String(x)).join(" "))
       },
+      warnSync: (...parts: unknown[]) => captured.push("WARN " + parts.map((x) => String(x)).join(" ")),
       debug: (...parts: unknown[]) => Effect.sync(() => captured.push(parts.map((x) => String(x)).join(" "))),
       warn: (...parts: unknown[]) => Effect.sync(() => captured.push("WARN " + parts.map((x) => String(x)).join(" ")))
     })

@@ -296,6 +296,8 @@ const makeLog = () => {
   const service = Log.of({
     debug: () => Effect.void,
     debugSync: () => undefined,
+    warnSync: (...parts) =>
+      warnings.push(parts.map((part) => (typeof part === "string" ? part : String(part))).join(" ")),
     warn: (...parts) =>
       Effect.sync(() => {
         warnings.push(parts.map((part) => (typeof part === "string" ? part : String(part))).join(" "))
@@ -352,9 +354,13 @@ const count = (daemon: FakeDaemon, method: string): number => daemon.methods().f
  * The Bridge's `[mcp]` log lines. They are diagnostics asserted next to the
  * external proof — the runtime the fake daemon last accepted, and its call
  * sequence — never as its substitute: the reason a runtime was replaced is
- * only observable through this line, the outcome never is.
+ * only observable through this line, the outcome never is. The
+ * relay-not-installed line is excluded: it is an environmental notice about
+ * the machine (no Windows node.exe / relay script), not something the
+ * runtime bookkeeping lost.
  */
-const mcpWarnings = (warnings: readonly string[]): string[] => warnings.filter((line) => line.includes("[mcp]"))
+const mcpWarnings = (warnings: readonly string[]): string[] =>
+  warnings.filter((line) => line.includes("[mcp]") && !line.includes("stdio relay not installed"))
 
 /** Waits in real time until the fake daemon has seen something: for a Turn that runs on the test clock. */
 const settled = (seen: () => boolean): Effect.Effect<void> =>

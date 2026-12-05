@@ -44,5 +44,11 @@ export const envServerRoot = (): string | undefined => process.env.ZCODE_SERVER_
 
 export const envServeBin = (): string | undefined => process.env.ZCODE_SERVE_BIN
 
+/** Windows node.exe that runs the loopback MCP stdio relay (session.ts). */
+export const envHttp2StdioNode = (): string | undefined => process.env.ZCODE_SERVE_ACP_HTTP2STDIO_NODE
+
+/** Where the loopback MCP stdio relay script lives (session.ts, scripts/install.sh). */
+export const envHttp2StdioScript = (): string | undefined => process.env.ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT
+
 /** The env a spawned daemon inherits — passthrough, not a config read. */
 export const childEnv = (): NodeJS.ProcessEnv => process.env

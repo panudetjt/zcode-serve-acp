@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- feat(mcp): relay loopback HTTP MCP servers through a Windows-side stdio bridge (WSL2 NAT keeps the daemon from reaching the client's `127.0.0.1`) — unrelease, pending install + agent restart
+
 ## v0.5.3 — 2026-12-02
 
 ### Bug Fixes
