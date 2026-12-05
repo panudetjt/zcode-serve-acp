@@ -31,6 +31,35 @@ export interface InitializeResult {
   authMethods: Array<{ id: string; name: string; description: string }>
 }
 
+export interface ClientCapabilities {
+  readonly protocolVersion: 1 | 2
+  readonly supportsCompactionUpdates: boolean
+}
+
+/**
+ * Negotiates protocol version and client-side capabilities from `initialize`
+ * params. ACP v2 clients receive `compaction_update` unconditionally; ACP v1
+ * clients only receive it when they advertise `clientCapabilities.session.compaction`.
+ */
+export const parseClientCapabilities = (params: Record<string, unknown>): ClientCapabilities => {
+  const requestedVersion = typeof params.protocolVersion === "number" ? params.protocolVersion : undefined
+  const protocolVersion: 1 | 2 = requestedVersion === 1 ? 1 : 2
+  if (protocolVersion === 2) {
+    return { protocolVersion, supportsCompactionUpdates: true }
+  }
+  const caps = params.clientCapabilities
+  const session =
+    typeof caps === "object" && caps !== null && !Array.isArray(caps)
+      ? (caps as Record<string, unknown>)["session"]
+      : undefined
+  const compaction =
+    typeof session === "object" && session !== null && !Array.isArray(session)
+      ? (session as Record<string, unknown>)["compaction"]
+      : undefined
+  const supportsCompactionUpdates = typeof compaction === "object" && compaction !== null && !Array.isArray(compaction)
+  return { protocolVersion, supportsCompactionUpdates }
+}
+
 /**
  * The Bridge speaks v2 and also serves v1 clients: an ACP v1 client
  * (OpenBot) must receive `protocolVersion: 1`, or it refuses the handshake.
@@ -269,17 +298,50 @@ export const rewriteSkillMention = (text: string, skills: DiscoveredSkill[]): st
   return promptPayload
 }
 
-/** slashCommands + `$`-prefixed skills, per T3 Code's command registry contract. */
+export interface AvailableCommand {
+  readonly type?: "command"
+  readonly name: string
+  readonly description: string
+}
+
+/** Ensures `compact` is present in advertised slash commands even if omitted by the daemon. */
+export const ensureCompactCommand = (
+  slashCommands: Array<{ name: string; description?: string }>
+): Array<{ name: string; description?: string }> => {
+  if (slashCommands.some((c) => c.name.trim().toLowerCase() === "compact")) {
+    return slashCommands
+  }
+  return [...slashCommands, { name: "compact", description: "Compact the current conversation context." }]
+}
+
+/**
+ * Parses `/compact` (with optional trailing preservation instructions) from a
+ * prompt string, returning `undefined` for ordinary prompts.
+ */
+export const parseCompactCommand = (text: string): { instructions?: string } | undefined => {
+  const match = /^\/compact(?:\s+([\s\S]+))?$/.exec(text.trim())
+  if (!match) return undefined
+  const instructions = match[1]?.trim()
+  return instructions ? { instructions } : {}
+}
+
+/**
+ * slashCommands + `$`-prefixed skills, per T3 Code's command registry contract.
+ * ACP v2 adds `type: "command"` so strict v2 clients do not drop entries.
+ */
 export const buildAvailableCommands = (
   slashCommands: Array<{ name: string; description?: string }>,
-  skills: DiscoveredSkill[]
-): Array<{ name: string; description?: string }> => [
-  ...slashCommands.map((c) => ({
-    name: c.name,
-    ...(c.description !== undefined ? { description: c.description } : {})
-  })),
-  ...skills.map((s) => ({
-    name: `$${s.name}`,
-    ...(s.description !== undefined ? { description: s.description } : {})
-  }))
-]
+  skills: DiscoveredSkill[],
+  options?: { readonly protocolVersion?: number }
+): AvailableCommand[] => {
+  const includeType = options?.protocolVersion === 2
+  const format = (name: string, description: string | undefined): AvailableCommand => ({
+    ...(includeType ? { type: "command" as const } : {}),
+    name,
+    description: description ?? ""
+  })
+  return [
+    ...slashCommands.map((c) => format(c.name, c.description)),
+    ...skills.map((s) => format(`$${s.name}`, s.description))
+  ]
+}

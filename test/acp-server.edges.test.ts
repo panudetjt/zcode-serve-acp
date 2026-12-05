@@ -101,6 +101,7 @@ const makeFixture = (script: SessionScript = {}, depsOverride: Partial<AcpServer
           return yield* Effect.fail(new Error("prompt rejected by daemon"))
         return { inputId: "inp-edge" }
       }) as never,
+    sendCompact: () => Effect.succeed({ inputId: "inp-compact" }) as never,
     resolveInteraction: (id, resolve) =>
       failResolve
         ? (Effect.fail(new Error("resolve rejected")) as never)

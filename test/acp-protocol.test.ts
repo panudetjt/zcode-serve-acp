@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test"
-import { buildInitializeResult, decodeMcpServers, McpServerSchema } from "../src/acp/protocol.ts"
+import {
+  buildAvailableCommands,
+  buildInitializeResult,
+  decodeMcpServers,
+  ensureCompactCommand,
+  McpServerSchema,
+  parseClientCapabilities,
+  parseCompactCommand
+} from "../src/acp/protocol.ts"
 import { toDaemonMcpServer } from "../src/serve/session.ts"
 import { Schema } from "effect"
 
@@ -178,5 +186,46 @@ describe("ACP protocol - MCP capabilities and schema", () => {
     })
     expect("args" in stdioEmpty && stdioEmpty.args).toEqual([])
     expect("env" in stdioEmpty && stdioEmpty.env).toEqual([])
+  })
+
+  test("parseClientCapabilities handles v2 and v1 session.compaction opt-in", () => {
+    expect(parseClientCapabilities({})).toEqual({ protocolVersion: 2, supportsCompactionUpdates: true })
+    expect(parseClientCapabilities({ protocolVersion: 2 })).toEqual({
+      protocolVersion: 2,
+      supportsCompactionUpdates: true
+    })
+    expect(parseClientCapabilities({ protocolVersion: 1 })).toEqual({
+      protocolVersion: 1,
+      supportsCompactionUpdates: false
+    })
+    expect(
+      parseClientCapabilities({ protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } })
+    ).toEqual({ protocolVersion: 1, supportsCompactionUpdates: true })
+    expect(
+      parseClientCapabilities({ protocolVersion: 1, clientCapabilities: { session: { compaction: null } } })
+    ).toEqual({ protocolVersion: 1, supportsCompactionUpdates: false })
+  })
+
+  test("ensureCompactCommand and buildAvailableCommands format commands for v1 and v2", () => {
+    const withCompact = ensureCompactCommand([{ name: "goal", description: "Set goal" }])
+    expect(withCompact.map((c) => c.name)).toEqual(["goal", "compact"])
+    expect(ensureCompactCommand([{ name: "Compact", description: "Existing" }])).toEqual([
+      { name: "Compact", description: "Existing" }
+    ])
+
+    const v2Cmds = buildAvailableCommands(withCompact, [{ name: "tdd" }], { protocolVersion: 2 })
+    expect(v2Cmds).toEqual([
+      { type: "command", name: "goal", description: "Set goal" },
+      { type: "command", name: "compact", description: "Compact the current conversation context." },
+      { type: "command", name: "$tdd", description: "" }
+    ])
+  })
+
+  test("parseCompactCommand parses /compact with and without instructions", () => {
+    expect(parseCompactCommand("/compact")).toEqual({})
+    expect(parseCompactCommand("  /compact  ")).toEqual({})
+    expect(parseCompactCommand("/compact preserve API types")).toEqual({ instructions: "preserve API types" })
+    expect(parseCompactCommand("/compaction")).toBeUndefined()
+    expect(parseCompactCommand("please compact this")).toBeUndefined()
   })
 })

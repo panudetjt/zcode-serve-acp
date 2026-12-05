@@ -71,6 +71,7 @@ function makeSubagentHarness(opts?: {
         promptStarted.openUnsafe()
         return { inputId: "inp-bg" }
       }),
+    sendCompact: () => Effect.succeed({ inputId: "inp-compact" }),
     setMode: () => Effect.void,
     sendCommand: () => Effect.void,
     resolveInteraction: () => Effect.succeed({ resolved: true }),
@@ -2644,5 +2645,216 @@ describe("AcpServer Effect handler", () => {
     ])
     await adjust(100)
     expect(((await run(Fiber.join(promptFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
+  })
+
+  test("advertises compact in session setup responses and dispatches /compact via sendCompact", async () => {
+    const { run, adjust } = makeTestClockRun()
+    let capturedHandlers: SessionHandlers<unknown> | undefined
+    const notifications: Array<{ method: string; params: unknown }> = []
+    const sendPromptCalls: string[] = []
+    const sendCompactCalls: Array<{ modelSelection: unknown; instructions: string | undefined }> = []
+    let deadStreamProbeCalls = 0
+
+    const mockSession: ServeSession = {
+      createSession: () =>
+        Effect.succeed({
+          daemonSessionId: "daemon-compact",
+          models: sampleModels,
+          skills: [{ name: "my-skill", description: "Skill" }],
+          slashCommands: [{ name: "goal", description: "Set goal" }],
+          raw: undefined
+        }),
+      setMcpServers: () => Effect.void,
+      sendPrompt: (text) =>
+        Effect.sync(() => {
+          sendPromptCalls.push(text)
+          return { inputId: "inp-text" }
+        }),
+      sendCompact: (modelSelection, instructions) =>
+        Effect.sync(() => {
+          sendCompactCalls.push({ modelSelection, instructions })
+          return { inputId: "inp-compact" }
+        }),
+      setMode: () => Effect.void,
+      sendCommand: () => Effect.void,
+      resolveInteraction: () => Effect.succeed({ resolved: true }),
+      listSubagents: () => Effect.succeed({ revision: 0, running: [], ended: { total: 0, items: [] } }),
+      subscribeChild: () => Effect.void,
+      unsubscribeChild: () => Effect.void,
+      getDaemonSessionId: Effect.succeed("daemon-compact"),
+      restartRuntime: Effect.void,
+      dispose: Effect.void
+    }
+
+    const server = AcpServer.make({
+      sessions: {
+        create: <E>(_cwd: string, handlers: SessionHandlers<E>) => {
+          capturedHandlers = handlers as SessionHandlers<unknown>
+          return Effect.succeed(mockSession)
+        }
+      } as unknown as ServeSessionFactory["Service"],
+      log: mockLog,
+      deadStreamProbe: {
+        probeTurn: () =>
+          Effect.sync(() => {
+            deadStreamProbeCalls++
+            return undefined
+          })
+      },
+      emitNotification: (method, params) => {
+        notifications.push({ method, params })
+        return Effect.void
+      },
+      clientRequest: () => Effect.fail(new ClientRequestError({ message: "unused" })),
+      fallbackModels: Effect.succeed(sampleModels)
+    })
+
+    // 1. ACP v2 initialize + session/new includes availableCommands with type: "command" and ensured compact
+    await run(server.handle("initialize", { protocolVersion: 2 }))
+    const created = (await run(server.handle("session/new", { sessionId: "compact-sess" }))) as {
+      availableCommands: Array<{ type?: string; name: string; description: string }>
+    }
+    expect(created.availableCommands).toEqual([
+      { type: "command", name: "goal", description: "Set goal" },
+      { type: "command", name: "compact", description: "Compact the current conversation context." },
+      { type: "command", name: "$my-skill", description: "Skill" }
+    ])
+
+    // session/resume on existing bridge also returns availableCommands
+    const resumed = (await run(server.handle("session/resume", { sessionId: "compact-sess" }))) as {
+      availableCommands: Array<{ type?: string; name: string; description: string }>
+    }
+    expect(resumed.availableCommands.some((c) => c.name === "compact" && c.type === "command")).toBe(true)
+
+    // 2. /compact prompt routes to sendCompact, emits compaction_update + usage_update, skips deadStreamProbe
+    notifications.length = 0
+    const fiber = await run(
+      Effect.forkDetach(
+        server.handle("session/prompt", {
+          sessionId: "compact-sess",
+          prompt: [{ type: "text", text: "/compact focus on API" }]
+        })
+      )
+    )
+    await adjust(10)
+    expect(sendPromptCalls).toEqual([])
+    expect(sendCompactCalls).toEqual([
+      {
+        modelSelection: {
+          providerId: "zai-provider",
+          modelId: "GLM-5.3",
+          options: { reasoningLevel: "max" }
+        },
+        instructions: "focus on API"
+      }
+    ])
+
+    await run(
+      capturedHandlers!.onConversationFrame({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 1,
+                entityId: "cmp-1",
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "manual", status: "running" }
+              }
+            },
+            {
+              op: "state.updated",
+              patch: { control: { activeWorks: [{ kind: "compact", startedAt: 1 }] } }
+            }
+          ]
+        }
+      })
+    )
+    await run(
+      capturedHandlers!.onConversationFrame({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 1,
+                entityId: "cmp-1",
+                kind: "timelineMarker",
+                marker: {
+                  type: "compact",
+                  origin: "manual",
+                  status: "success",
+                  tokensBefore: 80_000,
+                  tokensAfter: 12_000
+                }
+              }
+            },
+            {
+              op: "state.updated",
+              patch: {
+                control: { activeWorks: [], phase: "completedSuccess" },
+                usage: { contextWindow: { usedTokens: 12_000, maxTokens: 1_000_000 } }
+              }
+            }
+          ]
+        }
+      })
+    )
+
+    const result = (await run(Fiber.join(fiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+    expect(deadStreamProbeCalls).toBe(0)
+
+    const updates = notifications
+      .filter((n) => n.method === "session/update")
+      .map((n) => (n.params as { update: AcpUpdate }).update)
+    expect(updates.filter((u) => u.sessionUpdate === "compaction_update").map((u) => u.status)).toEqual([
+      "in_progress",
+      "completed"
+    ])
+    expect(updates.some((u) => u.sessionUpdate === "usage_update" && u.used === 12_000)).toBe(true)
+
+    // 3. ACP v1 client without clientCapabilities.session.compaction receives legacy tool_call fallback
+    await run(server.handle("initialize", { protocolVersion: 1, clientCapabilities: {} }))
+    notifications.length = 0
+    await run(
+      capturedHandlers!.onConversationFrame({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 2,
+                entityId: "cmp-v1",
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "auto", status: "running" }
+              }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 2,
+                entityId: "cmp-v1",
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "auto", status: "success", tokensBefore: 50_000, tokensAfter: 8_000 }
+              }
+            }
+          ]
+        }
+      })
+    )
+    const v1Updates = notifications
+      .filter((n) => n.method === "session/update")
+      .map((n) => (n.params as { update: AcpUpdate }).update)
+    expect(v1Updates.some((u) => u.sessionUpdate === "compaction_update")).toBe(false)
+    expect(
+      v1Updates.map((u) => ({ sessionUpdate: u.sessionUpdate, toolCallId: u.toolCallId, status: u.status }))
+    ).toEqual([
+      { sessionUpdate: "tool_call", toolCallId: "compact_cmp-v1", status: "in_progress" },
+      { sessionUpdate: "tool_call_update", toolCallId: "compact_cmp-v1", status: "completed" }
+    ])
   })
 })
