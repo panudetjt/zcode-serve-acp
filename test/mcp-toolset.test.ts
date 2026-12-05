@@ -8,6 +8,12 @@ import { Daemon, type DaemonConnection } from "../src/serve/daemon.ts"
 import { ServeSessionFactory, type ServeSession } from "../src/serve/session.ts"
 import { decodeRpcMessage, encodeRpcMessage, MSG } from "../src/serve/wire.ts"
 
+// These tests expect the t3-code loopback http fixture to reach a runtime
+// unchanged. Pin the stdio relay to "not installed" so the outcome does not
+// depend on whether scripts/install.sh has run on this machine.
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_NODE = "/nonexistent/zcode-relay-test/node.exe"
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT = "/nonexistent/zcode-relay-test/mcp-stdio-relay.mjs"
+
 /**
  * Issue #26 — the Client's MCP servers must be in whatever runtime the
  * session's Turn runs on. The real ServeSession over a real local WebSocket,

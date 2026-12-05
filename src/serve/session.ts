@@ -250,6 +250,25 @@ const isLoopbackHttpUrl = (url: string): boolean => {
 }
 
 /**
+ * node.exe runs on the Windows side and cannot resolve WSL paths — a literal
+ * `/mnt/c/...` argv entry makes it look for `\\wsl.localhost\<distro>\mnt\c\...`
+ * and die with MODULE_NOT_FOUND. Relay readiness (`existsSync`) runs inside the
+ * distro and needs the `/mnt/...` spelling, so the conversion happens only when
+ * the argv is built. Only `/mnt/<drive>/…` has a Windows meaning; anything else
+ * is returned unchanged (`undefined` here) so the caller can keep the value and
+ * warn.
+ */
+const WSL_MOUNT_PATH = /^\/mnt\/([A-Za-z])\/(.+)$/
+
+export const toWindowsPath = (script: string): string | undefined => {
+  const match = WSL_MOUNT_PATH.exec(script)
+  if (!match) return undefined
+  const [, drive, rest] = match
+  if (drive === undefined || rest === undefined) return undefined
+  return `${drive.toUpperCase()}:\\${rest.replaceAll("/", "\\")}`
+}
+
+/**
  * Map a client MCP server onto what the daemon channel expects. `warn` (the
  * session's `Log.warnSync`) fires when a loopback http/sse server would have
  * been rewritten to the stdio relay but the relay is not installed: the
@@ -263,7 +282,13 @@ export function toDaemonMcpServer(server: McpServer, warn?: (message: string) =>
       const command = envHttp2StdioNode() || HTTP2STDIO_NODE_DEFAULT
       const script = envHttp2StdioScript() || HTTP2STDIO_SCRIPT_DEFAULT
       if (existsSync(command) && existsSync(script)) {
-        const args = [script, "--url", server.url]
+        const windowsScript = toWindowsPath(script)
+        if (windowsScript === undefined) {
+          warn?.(
+            `[mcp] loopback ${server.type} server "${server.name}" keeps relay script "${script}" — not a /mnt/<drive>/ path, so Windows node.exe likely cannot load it; point ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT at the relay under /mnt/<drive>/`
+          )
+        }
+        const args = [windowsScript ?? script, "--url", server.url]
         for (const h of headers) args.push("--header", `${h.name}: ${h.value}`)
         return {
           name: server.name,

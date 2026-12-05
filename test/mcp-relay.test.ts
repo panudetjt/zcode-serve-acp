@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { existsSync } from "node:fs"
 import path from "node:path"
-import { toDaemonMcpServer } from "../src/serve/session.ts"
+import { toDaemonMcpServer, toWindowsPath } from "../src/serve/session.ts"
 
 const repo = path.resolve(import.meta.dir, "..")
 // Readiness only checks presence, so any existing file stands in for
 // node.exe; the relay script is the repo's real one.
 const EXISTING_FILE = process.execPath
 const RELAY_SCRIPT = path.join(repo, "assets", "mcp-stdio-relay.mjs")
+// Where scripts/install.sh copies the relay on this machine — present only
+// after a real install, so the /mnt/ conversion test skips when it is not.
+const INSTALLED_RELAY = "/mnt/c/Users/jame1/OpenBot/Shared/zcode-serve-acp/mcp-stdio-relay.mjs"
 
 const NODE_ENV = "ZCODE_SERVE_ACP_HTTP2STDIO_NODE"
 const SCRIPT_ENV = "ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT"
@@ -182,5 +186,57 @@ describe("toDaemonMcpServer loopback stdio relay rewrite", () => {
       isolation: "session",
       alwaysLoad: true
     })
+  })
+})
+
+describe("toDaemonMcpServer relay script path handed to Windows node.exe", () => {
+  test("an installed /mnt/c relay script reaches argv as a Windows path", () => {
+    test.skipIf(!existsSync(INSTALLED_RELAY))
+    setRelayEnv(EXISTING_FILE, INSTALLED_RELAY)
+    expect(toDaemonMcpServer(loopbackHttp)).toEqual({
+      name: "openbot",
+      command: EXISTING_FILE,
+      args: [
+        "C:\\Users\\jame1\\OpenBot\\Shared\\zcode-serve-acp\\mcp-stdio-relay.mjs",
+        "--url",
+        "http://127.0.0.1:53211/mcp",
+        "--header",
+        "Authorization: Bearer tok-123"
+      ],
+      env: [],
+      isolation: "session",
+      alwaysLoad: true
+    })
+  })
+
+  test("a plain Linux relay path is kept as-is and warned about", () => {
+    setRelayEnv(EXISTING_FILE, RELAY_SCRIPT)
+    const warnings: string[] = []
+    expect(toDaemonMcpServer(loopbackHttp, (message) => warnings.push(message))).toEqual({
+      name: "openbot",
+      command: EXISTING_FILE,
+      args: [RELAY_SCRIPT, "--url", "http://127.0.0.1:53211/mcp", "--header", "Authorization: Bearer tok-123"],
+      env: [],
+      isolation: "session",
+      alwaysLoad: true
+    })
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain(RELAY_SCRIPT)
+  })
+})
+
+describe("toWindowsPath", () => {
+  test("maps /mnt/<drive>/ onto <drive>:\\ with backslashes", () => {
+    expect(toWindowsPath("/mnt/c/Users/jame1/relay.mjs")).toBe("C:\\Users\\jame1\\relay.mjs")
+    expect(toWindowsPath("/mnt/d/data/relay.js")).toBe("D:\\data\\relay.js")
+  })
+
+  test("leaves everything that is not a /mnt/<drive>/ path alone", () => {
+    expect(toWindowsPath("/home/jame/work/relay.mjs")).toBeUndefined()
+    expect(toWindowsPath("/mnt/c")).toBeUndefined()
+    expect(toWindowsPath("/mnt/foo/bar.mjs")).toBeUndefined()
+    expect(toWindowsPath("C:\\Users\\jame1\\relay.mjs")).toBeUndefined()
+    expect(toWindowsPath("relay.mjs")).toBeUndefined()
+    expect(toWindowsPath("")).toBeUndefined()
   })
 })
