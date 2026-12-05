@@ -252,6 +252,10 @@ export interface ServeSession {
     modelSelection?: { providerId: string; modelId: string; options?: { reasoningLevel?: string } },
     attachments?: PromptAttachment[]
   ) => Effect.Effect<{ inputId: string }, SessionError | RpcError | RpcTimeout | ChannelClosed>
+  readonly sendCompact: (
+    modelSelection?: { providerId: string; modelId: string; options?: { reasoningLevel?: string } },
+    instructions?: string
+  ) => Effect.Effect<{ inputId: string }, SessionError | RpcError | RpcTimeout | ChannelClosed>
   readonly resolveInteraction: (
     interactionId: string,
     answer: unknown
@@ -917,6 +921,62 @@ const makeSession = <E>(
         return { inputId }
       })
 
+    const sendCompact: ServeSession["sendCompact"] = (modelSelection, instructions) =>
+      Effect.gen(function* () {
+        const { daemonSessionId, workspace } = yield* requireDaemonSession
+        yield* preflight
+        yield* ensureMcpServers(yield* getChannel)
+        const inputId = crypto.randomUUID()
+        const v4Call = Effect.gen(function* () {
+          const raw = yield* call(
+            "sendConversationCommandV4",
+            {
+              workspacePath: workspace.workspacePath,
+              workspaceIdentity: workspace.workspaceIdentity,
+              envelope: {
+                commandId: inputId,
+                clientId: CLIENT_ID,
+                sessionId: daemonSessionId,
+                type: "compact",
+                payload: {
+                  modelSelection: modelSelection?.modelId ? modelSelection : undefined
+                },
+                issuedAt: yield* Clock.currentTimeMillis
+              }
+            },
+            60_000
+          )
+          const ack = raw as { status?: string; message?: string; reasonCode?: string } | undefined
+          if (ack && ack.status !== "accepted" && ack.status !== "duplicate" && ack.status !== "noop") {
+            return yield* new SessionError({
+              message: `v4 command compact rejected (${ack.status}: ${ack.reasonCode ?? ""}${ack.message ? ` - ${ack.message}` : ""})`
+            })
+          }
+        })
+        const legacyCall = call(
+          "compactSession",
+          {
+            sessionId: daemonSessionId,
+            inputId,
+            workspacePath: workspace.workspacePath,
+            workspaceIdentity: workspace.workspaceIdentity,
+            ...(instructions !== undefined && instructions !== "" ? { instructions } : {})
+          },
+          300_000
+        )
+        yield* v4Call.pipe(
+          Effect.catchTag("RpcError", (cause) =>
+            Effect.gen(function* () {
+              yield* log.debug(
+                `[session] sendConversationCommandV4 compact rejected (${renderError(cause)}) — falling back to legacy compactSession`
+              )
+              yield* legacyCall
+            })
+          )
+        )
+        return { inputId }
+      })
+
     const resolveInteraction: ServeSession["resolveInteraction"] = (interactionId, answer) =>
       Effect.gen(function* () {
         const { daemonSessionId, workspace } = yield* requireDaemonSession
@@ -1405,6 +1465,7 @@ const makeSession = <E>(
       createSession,
       setMcpServers,
       sendPrompt,
+      sendCompact,
       resolveInteraction,
       setMode,
       sendCommand,

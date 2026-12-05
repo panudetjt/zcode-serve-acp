@@ -62,6 +62,9 @@ export interface AcpUpdate {
   used?: number
   size?: number
   cost?: { amount: number; currency: string } | null
+  compactionId?: string
+  summary?: Array<{ type: string; text?: string }>
+  error?: string | null
   _meta?: unknown
 }
 
@@ -1124,6 +1127,56 @@ export class FrameTranslator {
         continue
       }
       if (kind === "userInput" || kind === "meta") continue
+
+      if (kind === "timelineMarker") {
+        const marker = recAt(row.raw, "marker")
+        if (marker !== undefined && str(marker, "type") === "compact") {
+          const compactionId = str(row.raw, "entityId") ?? `compact_${rowId}`
+          const rawStatus = (str(marker, "status") ?? "running").toLowerCase()
+          const status =
+            rawStatus === "success" || rawStatus === "completed" || rawStatus === "noop"
+              ? "completed"
+              : rawStatus === "failed" || rawStatus === "error"
+                ? "failed"
+                : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "interrupted"
+                  ? "cancelled"
+                  : "in_progress"
+          const origin = str(marker, "origin")
+          const tokensBefore = num(marker, "tokensBefore")
+          const tokensAfter = num(marker, "tokensAfter")
+          const zcodeMeta: Record<string, unknown> = {
+            ...(origin !== undefined ? { origin } : {}),
+            ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+            ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+            ...(rawStatus === "noop" ? { noop: true } : {})
+          }
+          const meta = Object.keys(zcodeMeta).length > 0 ? { zcode: zcodeMeta } : undefined
+          const error = status === "failed" ? (str(marker, "error") ?? "Context compaction failed") : undefined
+          const summary =
+            status === "completed"
+              ? [
+                  {
+                    type: "text",
+                    text:
+                      rawStatus === "noop"
+                        ? "Context is already compact."
+                        : tokensBefore !== undefined && tokensAfter !== undefined
+                          ? `Compacted context from ${tokensBefore.toLocaleString("en-US")} to ${tokensAfter.toLocaleString("en-US")} tokens.`
+                          : "Context compacted."
+                  }
+                ]
+              : undefined
+          updates.push({
+            sessionUpdate: "compaction_update",
+            compactionId,
+            status,
+            ...(summary !== undefined ? { summary } : {}),
+            ...(error !== undefined ? { error } : {}),
+            ...(meta !== undefined ? { _meta: meta } : {})
+          })
+        }
+        continue
+      }
 
       if (kind === "usage") {
         const used = num(row.raw, "contextUsed")

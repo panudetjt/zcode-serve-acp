@@ -29,7 +29,11 @@ import {
   buildAvailableCommands,
   decodeMcpServers,
   decodePrompt,
+  ensureCompactCommand,
+  parseClientCapabilities,
+  parseCompactCommand,
   rewriteSkillMention,
+  type ClientCapabilities,
   type McpServer,
   type ModelSelection
 } from "./protocol.ts"
@@ -73,6 +77,7 @@ interface BridgeSession {
   currentMode?: string
   lastUsage?: TurnUsage
   readonly handledInteractions: Set<string>
+  readonly emittedCompactions: Set<string>
   readonly turn: Ref.Ref<Option.Option<TurnState>>
   readonly quietFiber: Ref.Ref<Option.Option<Fiber.Fiber<void, never>>>
   /** Debounced subagent batch-summary emission — armed on child sightings (see armSubagentsSummary). */
@@ -104,6 +109,8 @@ interface PromptAttempt {
   readonly prompt: string
   readonly modelSelection: ModelSelection | undefined
   readonly attachments: PromptAttachment[] | undefined
+  readonly isCompact?: boolean
+  readonly compactInstructions?: string
 }
 
 interface TurnState {
@@ -198,6 +205,8 @@ export class AcpServer extends Context.Service<
 const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const bridgeSessions = new Map<string, BridgeSession>()
   const { log, emitNotification, clientRequest } = deps
+  // Default to ACP v2 until `initialize` negotiates an explicit client capability set.
+  let clientCaps: ClientCapabilities = { protocolVersion: 2, supportsCompactionUpdates: true }
   // Read at construction (not import) time so tests can flip the env per server.
   const dumpFrames = envDump()
   const wsl = deps.wsl ?? envWsl
@@ -384,6 +393,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       if (
         probe === undefined ||
         Option.isNone(active) ||
+        active.value.attempt.isCompact === true ||
         active.value.continuationPending ||
         active.value.continuations >= AUTO_CONTINUE_CAP
       ) {
@@ -447,7 +457,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     "agent_message_chunk",
     "agent_thought_chunk",
     "tool_call",
-    "tool_call_update"
+    "tool_call_update",
+    "compaction_update"
   ])
 
   /**
@@ -532,7 +543,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       state.sawUpdate = false
       state.awaitingSubagents = false
       const sent = yield* Effect.exit(
-        bridge.serve.sendPrompt(state.attempt.prompt, state.attempt.modelSelection, state.attempt.attachments)
+        state.attempt.isCompact
+          ? bridge.serve.sendCompact(state.attempt.modelSelection, state.attempt.compactInstructions)
+          : bridge.serve.sendPrompt(state.attempt.prompt, state.attempt.modelSelection, state.attempt.attachments)
       )
       if (Exit.isFailure(sent)) {
         return yield* failTurn(bridge, String(Cause.squash(sent.cause)))
@@ -690,6 +703,36 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     )
   }
 
+  const normalizeCompactionForClient = (bridge: BridgeSession, update: AcpUpdate): AcpUpdate => {
+    if (clientCaps.supportsCompactionUpdates || update.sessionUpdate !== "compaction_update") {
+      return update
+    }
+    const compactionId = update.compactionId ?? "compact"
+    const isFirst = !bridge.emittedCompactions.has(compactionId)
+    bridge.emittedCompactions.add(compactionId)
+    const status =
+      update.status === "completed"
+        ? "completed"
+        : update.status === "failed" || update.status === "cancelled"
+          ? "failed"
+          : "in_progress"
+    const text =
+      update.error ??
+      update.summary
+        ?.map((block) => block.text ?? "")
+        .filter((line) => line.length > 0)
+        .join("\n")
+    return {
+      sessionUpdate: isFirst ? "tool_call" : "tool_call_update",
+      toolCallId: `compact_${compactionId}`,
+      title: "Compact context",
+      kind: "think",
+      status,
+      ...(text ? { content: [{ type: "content", content: { type: "text", text } }] } : {}),
+      ...(update._meta !== undefined ? { _meta: update._meta } : {})
+    }
+  }
+
   const onConversationFrame =
     (bridge: BridgeSession) =>
     (payload: unknown): Effect.Effect<void, PlatformError> =>
@@ -751,7 +794,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         }
         const at = yield* Clock.currentTimeMillis
         const deferWhileStreaming = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
-        for (const update of emitUpdates) {
+        for (const rawUpdate of emitUpdates) {
+          const update = normalizeCompactionForClient(bridge, rawUpdate)
           const deferKey = deferWhileStreaming && shouldDeferWhileStreaming(update) ? update.toolCallId : undefined
           if (deferKey !== undefined) {
             bridge.pendingChildUpdates.set(deferKey, update)
@@ -1080,6 +1124,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         models: [],
         skills: [],
         handledInteractions: new Set<string>(),
+        emittedCompactions: new Set<string>(),
         turn: Ref.makeUnsafe(Option.none()),
         quietFiber: Ref.makeUnsafe(Option.none()),
         summaryFiber: Ref.makeUnsafe(Option.none()),
@@ -1101,12 +1146,17 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       return bridge
     })
 
+  const sessionAvailableCommands = (bridge: BridgeSession) =>
+    buildAvailableCommands(bridge.slashCommands ?? [], bridge.skills, {
+      protocolVersion: clientCaps.protocolVersion
+    })
+
   const emitAvailableCommands = (bridge: BridgeSession): Effect.Effect<void, PlatformError> =>
     emitNotification("session/update", {
       sessionId: bridge.id,
       update: {
         sessionUpdate: "available_commands_update",
-        availableCommands: buildAvailableCommands(bridge.slashCommands ?? [], bridge.skills)
+        availableCommands: sessionAvailableCommands(bridge)
       }
     })
 
@@ -1149,7 +1199,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       }
       bridge.models = models
       bridge.skills = created.skills ?? []
-      bridge.slashCommands = created.slashCommands ?? []
+      bridge.slashCommands = ensureCompactCommand(created.slashCommands ?? [])
       bridge.currentMode = created.currentMode ?? bridge.currentMode
       const currentModel = current
         ? (models.find((m) => `${m.providerId}/${m.modelId}` === current || m.modelId === current) ?? models[0])
@@ -1176,6 +1226,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         sessionId: bridge.id,
         models: modelsAcp,
         configOptions: buildConfigOptions(bridge),
+        availableCommands: sessionAvailableCommands(bridge),
         _meta: { t3SessionLoadReady: "replay_idle" }
       }
     })
@@ -1218,8 +1269,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     Effect.gen(function* () {
       switch (method) {
         case "initialize": {
-          const requestedVersion = typeof params.protocolVersion === "number" ? params.protocolVersion : undefined
-          return buildInitializeResult(requestedVersion)
+          clientCaps = parseClientCapabilities(params)
+          return buildInitializeResult(clientCaps.protocolVersion)
         }
         case "auth/authenticate": {
           // The daemon owns credentials — nothing to do.
@@ -1253,6 +1304,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
                   : undefined
               ),
               configOptions: buildConfigOptions(bridge),
+              availableCommands: sessionAvailableCommands(bridge),
               _meta: { t3SessionLoadReady: "replay_idle" }
             }
           }
@@ -1288,10 +1340,12 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
                   ...(bridge.thoughtLevel !== undefined ? { options: { reasoningLevel: bridge.thoughtLevel } } : {})
                 }
               : undefined
+          const compactCmd = attachments.length === 0 ? parseCompactCommand(prompt.text) : undefined
           const attempt: PromptAttempt = {
             prompt: promptPayload,
             modelSelection,
-            attachments: attachments.length > 0 ? attachments : undefined
+            attachments: attachments.length > 0 ? attachments : undefined,
+            ...(compactCmd !== undefined ? { isCompact: true, compactInstructions: compactCmd.instructions } : {})
           }
           // Pre-flight (issue #21): a Turn that crashed earlier may have left
           // open tool parts behind. Before startTurn(), so that anything the
@@ -1309,9 +1363,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           // the stream from here (a foreign Turn that was still ending when
           // this prompt was sent had its frames flushed or dropped above).
           bridge.foreignText = ""
-          const sendResult = yield* bridge.serve
-            .sendPrompt(attempt.prompt, attempt.modelSelection, attempt.attachments)
-            .pipe(Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message })))
+          const sendResult = yield* (
+            attempt.isCompact
+              ? bridge.serve.sendCompact(attempt.modelSelection, attempt.compactInstructions)
+              : bridge.serve.sendPrompt(attempt.prompt, attempt.modelSelection, attempt.attachments)
+          ).pipe(Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message })))
           // Turn lifecycle: the Deferred is completed from frame handlers.
           const state: TurnState = {
             deferred: Deferred.makeUnsafe<string, AcpMethodError>(),

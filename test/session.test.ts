@@ -1120,4 +1120,127 @@ describe("ServeSession teardown edge", () => {
       server.stop(true)
     }
   })
+
+  test("sendCompact sends v4 compact command and falls back to legacy compactSession on RpcError", async () => {
+    const serverCalls: Array<{ method: string; arg: unknown }> = []
+    let v4Behavior: "accept" | "reject-lock" | "rpc-error" = "accept"
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          const type = decoded.header[0]
+          const id = decoded.header[1] as number
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          const arg = Array.isArray(decoded.body) ? decoded.body[0] : undefined
+
+          if (type === MSG.Promise) {
+            serverCalls.push({ method, arg })
+            if (channel === "project" && method === "saveProject") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { id: "proj-compact" }))
+            } else if (channel === "zcode-session" && method === "createSession") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-compact" }))
+            } else if (channel === "zcode-agent" && method === "sendConversationCommandV4") {
+              if (v4Behavior === "rpc-error") {
+                ws.send(encodeRpcMessage([MSG.PromiseError, id, "Method not found"]))
+              } else if (v4Behavior === "reject-lock") {
+                ws.send(
+                  encodeRpcMessage([MSG.PromiseSuccess, id], {
+                    status: "rejected",
+                    reasonCode: "guard.compactOperationLock",
+                    message: "Compact is already running"
+                  })
+                )
+              } else {
+                ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { status: "accepted" }))
+              }
+            } else if (channel === "zcode-agent" && method === "compactSession") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { response: "ok" }))
+            } else {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+            }
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 12345, state: "ready", version: "3.19.0", pid: 999 },
+        token: "tok",
+        wsPath: "/ws/host"
+      }),
+      readStatus: Effect.succeed({
+        host: "localhost",
+        port: server.port ?? 12345,
+        state: "ready",
+        version: "3.19.0",
+        pid: 999
+      }),
+      getCapability: () => Effect.succeed("mock-cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/workspace", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+
+      // 1. Happy path: v4 command envelope type="compact"
+      const res1 = yield* session.sendCompact({ providerId: "zai", modelId: "glm-5" })
+      expect(typeof res1.inputId).toBe("string")
+      const v4Call = serverCalls.find(
+        (c) => c.method === "sendConversationCommandV4" && (c.arg as any)?.envelope?.type === "compact"
+      )
+      expect(v4Call).toBeDefined()
+      expect((v4Call?.arg as any)?.envelope?.payload?.modelSelection).toEqual({
+        providerId: "zai",
+        modelId: "glm-5"
+      })
+
+      // 2. Ack rejection (e.g. compactOperationLock) fails with SessionError and does not retry legacy
+      v4Behavior = "reject-lock"
+      const lockErr = yield* Effect.flip(session.sendCompact())
+      expect(lockErr._tag).toBe("SessionError")
+      expect(serverCalls.some((c) => c.method === "compactSession")).toBe(false)
+
+      // 3. RpcError on v4 falls back to legacy compactSession with instructions
+      v4Behavior = "rpc-error"
+      const res3 = yield* session.sendCompact(undefined, "keep types")
+      expect(typeof res3.inputId).toBe("string")
+      const legacyCall = serverCalls.find((c) => c.method === "compactSession")
+      expect(legacyCall).toBeDefined()
+      expect((legacyCall?.arg as any)?.instructions).toBe("keep types")
+
+      yield* session.dispose
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
 })

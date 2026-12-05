@@ -3308,4 +3308,172 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
     })
   })
+
+  describe("context compaction timelineMarker translation", () => {
+    it("translates compact timelineMarker lifecycle (running -> success, noop, failed, cancelled)", () => {
+      const translator = new FrameTranslator(() => {})
+
+      const running = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 10,
+                entityId: "op-compact-1",
+                kind: "timelineMarker",
+                lane: "assistantWork",
+                marker: { type: "compact", origin: "manual", status: "running" }
+              }
+            },
+            {
+              op: "state.updated",
+              patch: { control: { activeWorks: [{ kind: "compact", startedAt: 1 }] } }
+            }
+          ]
+        }
+      })
+      expect(running.hasActiveWork).toBe(true)
+      expect(running.updates).toEqual([
+        {
+          sessionUpdate: "compaction_update",
+          compactionId: "op-compact-1",
+          status: "in_progress",
+          _meta: { zcode: { origin: "manual" } }
+        }
+      ])
+
+      const completed = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 10,
+                entityId: "op-compact-1",
+                kind: "timelineMarker",
+                lane: "assistantWork",
+                marker: {
+                  type: "compact",
+                  origin: "manual",
+                  status: "success",
+                  tokensBefore: 120_000,
+                  tokensAfter: 18_500
+                }
+              }
+            },
+            {
+              op: "state.updated",
+              patch: {
+                control: { activeWorks: [] },
+                usage: { contextWindow: { usedTokens: 18_500, maxTokens: 1_000_000 } }
+              }
+            }
+          ]
+        }
+      })
+      expect(completed.hasActiveWork).toBe(false)
+      expect(completed.updates).toEqual([
+        {
+          sessionUpdate: "compaction_update",
+          compactionId: "op-compact-1",
+          status: "completed",
+          summary: [{ type: "text", text: "Compacted context from 120,000 to 18,500 tokens." }],
+          _meta: { zcode: { origin: "manual", tokensBefore: 120_000, tokensAfter: 18_500 } }
+        },
+        {
+          sessionUpdate: "usage_update",
+          used: 18_500,
+          size: 1_000_000
+        }
+      ])
+
+      const noop = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 11,
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "auto", status: "noop" }
+              }
+            }
+          ]
+        }
+      })
+      expect(noop.updates).toEqual([
+        {
+          sessionUpdate: "compaction_update",
+          compactionId: "compact_11",
+          status: "completed",
+          summary: [{ type: "text", text: "Context is already compact." }],
+          _meta: { zcode: { origin: "auto", noop: true } }
+        }
+      ])
+
+      const failed = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 12,
+                entityId: "op-compact-err",
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "manual", status: "failed", error: "model overloaded" }
+              }
+            }
+          ]
+        }
+      })
+      expect(failed.updates).toEqual([
+        {
+          sessionUpdate: "compaction_update",
+          compactionId: "op-compact-err",
+          status: "failed",
+          error: "model overloaded",
+          _meta: { zcode: { origin: "manual" } }
+        }
+      ])
+
+      const cancelled = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: {
+                rowId: 13,
+                entityId: "op-compact-cancel",
+                kind: "timelineMarker",
+                marker: { type: "compact", origin: "auto", status: "cancelled" }
+              }
+            },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 14,
+                kind: "timelineMarker",
+                marker: { type: "modelChange", toProvider: "zai", toModel: "glm-5", toThought: "max" }
+              }
+            }
+          ]
+        }
+      })
+      expect(cancelled.updates).toEqual([
+        {
+          sessionUpdate: "compaction_update",
+          compactionId: "op-compact-cancel",
+          status: "cancelled",
+          _meta: { zcode: { origin: "auto" } }
+        }
+      ])
+      expect(translator.debugSummary()).toBe("ops=- kinds=-")
+    })
+  })
 })
