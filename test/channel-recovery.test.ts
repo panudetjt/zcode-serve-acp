@@ -8,6 +8,12 @@ import { Daemon, type DaemonConnection, type ServerStatus } from "../src/serve/d
 import { ServeSessionFactory } from "../src/serve/session.ts"
 import { decodeRpcMessage, encodeRpcMessage, MSG } from "../src/serve/wire.ts"
 
+// These tests expect loopback http/sse servers to pass through untouched.
+// Pin the stdio relay to "not installed" so the outcome does not depend on
+// whether scripts/install.sh has run on this machine.
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_NODE = "/nonexistent/zcode-relay-test/node.exe"
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT = "/nonexistent/zcode-relay-test/mcp-stdio-relay.mjs"
+
 /**
  * Issue #5 channel recovery: zombie channels, daemon restarts, and the
  * fail-fast fallback. Scenarios follow the issue's Testing Decisions —

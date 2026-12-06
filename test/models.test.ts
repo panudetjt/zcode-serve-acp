@@ -73,7 +73,7 @@ describe("initialize agentCapabilities", () => {
   it("advertises image prompt support and session resume/load in initialize agentCapabilities", async () => {
     const acp = AcpServer.make({
       sessions: { create: () => Effect.die("not used") } as never,
-      log: Log.of({ debug: () => Effect.void, warn: () => Effect.void, debugSync: () => {} }),
+      log: Log.of({ debug: () => Effect.void, warn: () => Effect.void, debugSync: () => {}, warnSync: () => {} }),
       emitNotification: () => Effect.void,
       clientRequest: () => Effect.fail(new ClientRequestError({ message: "not used" })),
       fallbackModels: Effect.succeed([])

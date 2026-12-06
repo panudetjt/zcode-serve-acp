@@ -17,7 +17,8 @@ import type { AvailableModel, ServeSession, ServeSessionFactory } from "../src/s
 const mockLog: Log["Service"] = {
   debug: () => Effect.void,
   warn: () => Effect.void,
-  debugSync: () => {}
+  debugSync: () => {},
+  warnSync: () => {}
 }
 
 const sampleModels: AvailableModel[] = [
@@ -62,6 +63,7 @@ const makeHarness = (options?: { timeoutMs?: number }): Effect.Effect<Harness> =
     const warnings: string[] = []
     const log: Log["Service"] = {
       debug: () => Effect.void,
+      warnSync: (...parts) => warnings.push(parts.map(String).join(" ")),
       warn: (...parts) =>
         Effect.sync(() => {
           warnings.push(parts.map(String).join(" "))

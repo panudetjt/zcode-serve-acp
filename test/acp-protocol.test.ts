@@ -11,6 +11,12 @@ import {
 import { toDaemonMcpServer } from "../src/serve/session.ts"
 import { Schema } from "effect"
 
+// These tests expect loopback http/sse servers to pass through untouched.
+// Pin the stdio relay to "not installed" so the outcome does not depend on
+// whether scripts/install.sh has run on this machine.
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_NODE = "/nonexistent/zcode-relay-test/node.exe"
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT = "/nonexistent/zcode-relay-test/mcp-stdio-relay.mjs"
+
 describe("ACP protocol - MCP capabilities and schema", () => {
   test("buildInitializeResult advertises dual v1/v2 capabilities with protocolVersion 2", () => {
     const init = buildInitializeResult()

@@ -38,6 +38,12 @@
 # reinstall the just-replaced binary. Pass a .safety name explicitly to
 # restore one.
 #
+# Install mode also copies the MCP stdio relay script (assets/
+# mcp-stdio-relay.mjs) to the Windows-readable path the bridge looks at for
+# loopback http/sse MCP servers: $ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT if set
+# (its directory is used), else the default OpenBot shared path. Skipped
+# silently off WSL (no /mnt/c).
+#
 # Examples:
 #   scripts/install.sh
 #   scripts/install.sh --restart --verify
@@ -59,6 +65,9 @@ bakdir=""
 restore_src=""
 tmp_file=""
 pids_found=()
+
+readonly RELAY_SRC="assets/mcp-stdio-relay.mjs"
+readonly RELAY_DEST_DEFAULT="/mnt/c/Users/jame1/OpenBot/Shared/zcode-serve-acp/mcp-stdio-relay.mjs"
 
 readonly GLOBAL_AGENTS_BEGIN="<!-- zcode-serve-acp:begin (managed by scripts/install.sh) -->"
 readonly GLOBAL_AGENTS_END="<!-- zcode-serve-acp:end -->"
@@ -598,6 +607,41 @@ remove_global_agents() {
 }
 
 #######################################
+# Copy the MCP stdio relay script to the Windows-readable path the bridge
+# looks at when rewriting a loopback http/sse MCP server:
+# $ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT's directory if that is set, else the
+# default OpenBot shared path. A no-op off WSL (no /mnt/c) — the relay only
+# exists to cross the WSL→Windows boundary.
+# Globals:
+#   repo, RELAY_SRC, RELAY_DEST_DEFAULT
+# Arguments:
+#   None
+# Outputs:
+#   Status line on stdout; skip note on stdout.
+# Returns:
+#   0 (also when skipped).
+#######################################
+install_relay() {
+  local dest
+  if [[ -n ${ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT:-} ]]; then
+    dest=$ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT
+  elif [[ -d /mnt/c ]]; then
+    dest=$RELAY_DEST_DEFAULT
+  else
+    echo "install: relay script not copied (no /mnt/c — the stdio relay is WSL-only)"
+    return 0
+  fi
+  local src="$repo/$RELAY_SRC"
+  if [[ ! -f $src ]]; then
+    echo "install: warning: relay script missing in the repo: $src" >&2
+    return 0
+  fi
+  mkdir -p -- "$(dirname -- "$dest")"
+  cp -f -- "$src" "$dest"
+  echo "install: relay script -> $dest"
+}
+
+#######################################
 # Entry point.
 # Globals:
 #   mode, dest, do_verify, tmp_file, restore_src
@@ -661,6 +705,10 @@ main() {
   else
     echo "install: restored $(basename "$restore_src") ->" \
       "$dest ($sha, $size)"
+  fi
+
+  if [[ $mode == install ]]; then
+    install_relay
   fi
 
   cutover

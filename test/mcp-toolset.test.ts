@@ -8,6 +8,12 @@ import { Daemon, type DaemonConnection } from "../src/serve/daemon.ts"
 import { ServeSessionFactory, type ServeSession } from "../src/serve/session.ts"
 import { decodeRpcMessage, encodeRpcMessage, MSG } from "../src/serve/wire.ts"
 
+// These tests expect the t3-code loopback http fixture to reach a runtime
+// unchanged. Pin the stdio relay to "not installed" so the outcome does not
+// depend on whether scripts/install.sh has run on this machine.
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_NODE = "/nonexistent/zcode-relay-test/node.exe"
+process.env.ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT = "/nonexistent/zcode-relay-test/mcp-stdio-relay.mjs"
+
 /**
  * Issue #26 — the Client's MCP servers must be in whatever runtime the
  * session's Turn runs on. The real ServeSession over a real local WebSocket,
@@ -296,6 +302,8 @@ const makeLog = () => {
   const service = Log.of({
     debug: () => Effect.void,
     debugSync: () => undefined,
+    warnSync: (...parts) =>
+      warnings.push(parts.map((part) => (typeof part === "string" ? part : String(part))).join(" ")),
     warn: (...parts) =>
       Effect.sync(() => {
         warnings.push(parts.map((part) => (typeof part === "string" ? part : String(part))).join(" "))
@@ -352,9 +360,13 @@ const count = (daemon: FakeDaemon, method: string): number => daemon.methods().f
  * The Bridge's `[mcp]` log lines. They are diagnostics asserted next to the
  * external proof — the runtime the fake daemon last accepted, and its call
  * sequence — never as its substitute: the reason a runtime was replaced is
- * only observable through this line, the outcome never is.
+ * only observable through this line, the outcome never is. The
+ * relay-not-installed line is excluded: it is an environmental notice about
+ * the machine (no Windows node.exe / relay script), not something the
+ * runtime bookkeeping lost.
  */
-const mcpWarnings = (warnings: readonly string[]): string[] => warnings.filter((line) => line.includes("[mcp]"))
+const mcpWarnings = (warnings: readonly string[]): string[] =>
+  warnings.filter((line) => line.includes("[mcp]") && !line.includes("stdio relay not installed"))
 
 /** Waits in real time until the fake daemon has seen something: for a Turn that runs on the test clock. */
 const settled = (seen: () => boolean): Effect.Effect<void> =>

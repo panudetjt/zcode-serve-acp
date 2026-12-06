@@ -18,6 +18,11 @@ export interface LogShape {
    * (the frame translator folds synchronously, so it cannot yield an Effect).
    */
   debugSync: (...parts: readonly unknown[]) => void
+  /**
+   * Same sink as `warn`, for callers that run outside the runtime (the MCP
+   * server rewrite maps synchronously, so it cannot yield an Effect).
+   */
+  warnSync: (...parts: readonly unknown[]) => void
 }
 
 export class Log extends Context.Service<Log, LogShape>()("zcode-serve-acp/Log") {
@@ -25,8 +30,12 @@ export class Log extends Context.Service<Log, LogShape>()("zcode-serve-acp/Log")
     const debugSync = (...parts: readonly unknown[]): void => {
       if (debug) console.error(...parts)
     }
+    const warnSync = (...parts: readonly unknown[]): void => {
+      console.error(...parts)
+    }
     return Log.of({
       debugSync,
+      warnSync,
       debug: (...parts) => Effect.sync(() => debugSync(...parts)),
       warn: (...parts) =>
         Effect.sync(() => {

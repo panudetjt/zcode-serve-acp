@@ -23,9 +23,11 @@
  * Bridge exits non-zero so the Client's runtime recovery restarts it.
  */
 import { Clock, Context, Effect, Exit, Layer, Option, Ref, Result, Schema, Semaphore } from "effect"
+import { existsSync } from "node:fs"
 import * as ScopeType from "effect/Scope"
 import * as Socket from "effect/socket/Socket"
 import { ChannelClosed, RpcError, RpcTimeout, SessionError, renderError, tolerate } from "../errors.ts"
+import { envHttp2StdioNode, envHttp2StdioScript } from "../config.ts"
 import { Log } from "../log.ts"
 import { ChannelClient, type ServerRequestHandler } from "./channel.ts"
 import { Daemon, type DaemonConnection, type ServerStatus } from "./daemon.ts"
@@ -213,13 +215,99 @@ const LIFECYCLE_TIMEOUT_MS = 15_000
 const LIFECYCLE_SETTLE_BUDGET_MS = 20_000
 const LIFECYCLE_SETTLE_POLL_MS = 250
 
-export function toDaemonMcpServer(server: McpServer): DaemonMcpServer {
+/**
+ * WSL2 NAT splits the loopback: an MCP server the client bound to
+ * `127.0.0.1:<port>` on Windows is unreachable from the daemon inside the
+ * distro (the daemon log shows "Version negotiation probe failed: fetch
+ * failed"). A stdio server does not have this problem — the daemon spawns it
+ * through WSL→Windows interop, the same boundary wsl.exe itself crosses — so
+ * a loopback http/sse server is rewritten to one: Windows node.exe running
+ * the relay script (assets/mcp-stdio-relay.mjs, copied by scripts/install.sh
+ * to a Windows-readable path), which the daemon drives over stdio while the
+ * relay POSTs to the original URL from the Windows side, where 127.0.0.1 is
+ * the client's server. Config rides on argv because env does not cross the
+ * WSL→Windows boundary without WSLENV.
+ */
+const HTTP2STDIO_NODE_DEFAULT = "/mnt/c/Program Files/nodejs/node.exe"
+/** Where scripts/install.sh copies assets/mcp-stdio-relay.mjs. */
+const HTTP2STDIO_SCRIPT_DEFAULT = "/mnt/c/Users/jame1/OpenBot/Shared/zcode-serve-acp/mcp-stdio-relay.mjs"
+
+/**
+ * Whether `url` points at a loopback host over HTTP(S) — the only http/sse
+ * shape the relay can stand in for. Remote http/sse servers must pass
+ * through untouched.
+ */
+const isLoopbackHttpUrl = (url: string): boolean => {
+  try {
+    const parsed = new URL(url)
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * node.exe runs on the Windows side and cannot resolve WSL paths — a literal
+ * `/mnt/c/...` argv entry makes it look for `\\wsl.localhost\<distro>\mnt\c\...`
+ * and die with MODULE_NOT_FOUND. Relay readiness (`existsSync`) runs inside the
+ * distro and needs the `/mnt/...` spelling, so the conversion happens only when
+ * the argv is built. Only `/mnt/<drive>/…` has a Windows meaning; anything else
+ * is returned unchanged (`undefined` here) so the caller can keep the value and
+ * warn.
+ */
+const WSL_MOUNT_PATH = /^\/mnt\/([A-Za-z])\/(.+)$/
+
+export const toWindowsPath = (script: string): string | undefined => {
+  const match = WSL_MOUNT_PATH.exec(script)
+  if (!match) return undefined
+  const [, drive, rest] = match
+  if (drive === undefined || rest === undefined) return undefined
+  return `${drive.toUpperCase()}:\\${rest.replaceAll("/", "\\")}`
+}
+
+/**
+ * Map a client MCP server onto what the daemon channel expects. `warn` (the
+ * session's `Log.warnSync`) fires when a loopback http/sse server would have
+ * been rewritten to the stdio relay but the relay is not installed: the
+ * server then passes through as http/sse and the daemon will not reach it
+ * across the WSL boundary.
+ */
+export function toDaemonMcpServer(server: McpServer, warn?: (message: string) => void): DaemonMcpServer {
   if ("type" in server && (server.type === "http" || server.type === "sse")) {
+    const headers = server.headers ? server.headers.map((h) => ({ name: h.name, value: h.value })) : []
+    if (isLoopbackHttpUrl(server.url)) {
+      const command = envHttp2StdioNode() || HTTP2STDIO_NODE_DEFAULT
+      const script = envHttp2StdioScript() || HTTP2STDIO_SCRIPT_DEFAULT
+      if (existsSync(command) && existsSync(script)) {
+        const windowsScript = toWindowsPath(script)
+        if (windowsScript === undefined) {
+          warn?.(
+            `[mcp] loopback ${server.type} server "${server.name}" keeps relay script "${script}" — not a /mnt/<drive>/ path, so Windows node.exe likely cannot load it; point ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT at the relay under /mnt/<drive>/`
+          )
+        }
+        const args = [windowsScript ?? script, "--url", server.url]
+        for (const h of headers) args.push("--header", `${h.name}: ${h.value}`)
+        return {
+          name: server.name,
+          command,
+          args,
+          env: [],
+          isolation: "session",
+          alwaysLoad: true
+        }
+      }
+      warn?.(
+        `[mcp] loopback ${server.type} server "${server.name}" left as-is — stdio relay not installed (Windows node.exe or relay script missing; see ZCODE_SERVE_ACP_HTTP2STDIO_NODE / ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT)`
+      )
+    }
     return {
       name: server.name,
       type: server.type,
       url: server.url,
-      headers: server.headers ? server.headers.map((h) => ({ name: h.name, value: h.value })) : [],
+      headers,
       isolation: "session",
       alwaysLoad: true
     }
@@ -764,7 +852,7 @@ const makeSession = <E>(
         }
         if (modelSelection !== undefined && modelSelection !== null) arg.model = modelSelection
         if (mcpServers !== undefined && mcpServers.length > 0) {
-          const daemonMcpServers = mcpServers.map(toDaemonMcpServer)
+          const daemonMcpServers = mcpServers.map((server) => toDaemonMcpServer(server, log.warnSync))
           arg.mcpServers = daemonMcpServers
           yield* Ref.set(mcpServersRef, Option.some(daemonMcpServers))
           yield* Ref.set(mcpAssertedRef, Option.none())
@@ -832,7 +920,7 @@ const makeSession = <E>(
     const setMcpServers: ServeSession["setMcpServers"] = (mcpServers) =>
       Effect.gen(function* () {
         if (mcpServers.length === 0) return
-        const daemonMcpServers = mcpServers.map(toDaemonMcpServer)
+        const daemonMcpServers = mcpServers.map((server) => toDaemonMcpServer(server, log.warnSync))
         const known = yield* Ref.get(mcpServersRef)
         if (Option.isSome(known) && JSON.stringify(known.value) === JSON.stringify(daemonMcpServers)) return
         yield* Ref.set(mcpServersRef, Option.some(daemonMcpServers))
