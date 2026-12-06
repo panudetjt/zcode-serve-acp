@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.0 — 2026-12-06
+
+### Features
+- feat(mcp): relay loopback http/sse MCP servers through a Windows-node stdio bridge (48a4645) — @panudetjt
+- feat(acp): implement context compaction support (42cfc34) — @panudetjt
+
+### Bug Fixes
+- fix(test,install): fix skipIf syntax and honor relay env override off WSL (51c384a) — @panudetjt
+- fix(mcp): hand the stdio relay script to Windows node.exe as a Windows path (2c22799) — @panudetjt
+
+### Chores
+- chore(changelog): remove Unreleased section before v0.6.0 release (ce958ed) — @panudetjt
+
 ## v0.5.3 — 2026-12-02
 
 ### Bug Fixes
