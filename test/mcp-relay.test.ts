@@ -190,8 +190,7 @@ describe("toDaemonMcpServer loopback stdio relay rewrite", () => {
 })
 
 describe("toDaemonMcpServer relay script path handed to Windows node.exe", () => {
-  test("an installed /mnt/c relay script reaches argv as a Windows path", () => {
-    test.skipIf(!existsSync(INSTALLED_RELAY))
+  test.skipIf(!existsSync(INSTALLED_RELAY))("an installed /mnt/c relay script reaches argv as a Windows path", () => {
     setRelayEnv(EXISTING_FILE, INSTALLED_RELAY)
     expect(toDaemonMcpServer(loopbackHttp)).toEqual({
       name: "openbot",

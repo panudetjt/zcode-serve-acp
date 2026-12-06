@@ -622,7 +622,12 @@ remove_global_agents() {
 #   0 (also when skipped).
 #######################################
 install_relay() {
-  if [[ ! -d /mnt/c ]]; then
+  local dest
+  if [[ -n ${ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT:-} ]]; then
+    dest=$ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT
+  elif [[ -d /mnt/c ]]; then
+    dest=$RELAY_DEST_DEFAULT
+  else
     echo "install: relay script not copied (no /mnt/c — the stdio relay is WSL-only)"
     return 0
   fi
@@ -630,12 +635,6 @@ install_relay() {
   if [[ ! -f $src ]]; then
     echo "install: warning: relay script missing in the repo: $src" >&2
     return 0
-  fi
-  local dest
-  if [[ -n ${ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT:-} ]]; then
-    dest=$ZCODE_SERVE_ACP_HTTP2STDIO_SCRIPT
-  else
-    dest=$RELAY_DEST_DEFAULT
   fi
   mkdir -p -- "$(dirname -- "$dest")"
   cp -f -- "$src" "$dest"
