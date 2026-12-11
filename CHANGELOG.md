@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.1 — 2026-12-11
+
+### Bug Fixes
+- fix(session): fail fast when the channel settles during the restart permit wait (a212e63) — @panudetjt
+- fix: avoid deadlock during session runtime recovery (225f168) — @panudetjt
+
 ## v0.6.0 — 2026-12-06
 
 ### Features
