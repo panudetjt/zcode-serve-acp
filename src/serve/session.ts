@@ -1510,44 +1510,49 @@ const makeSession = <E>(
       )
     })
 
-    const restartRuntime: ServeSession["restartRuntime"] = mcpPermit.withPermit(
-      Effect.gen(function* () {
-        const session = yield* requireDaemonSession
-        const channel = yield* getChannel
-        // The generation of the runtime being stopped: a resume that does not
-        // mint another one did not make the runtime that now exists.
-        const before = yield* readLifecycle(channel)
-        const mcpServers = yield* Ref.get(mcpServersRef)
-        const servers = Option.isSome(mcpServers) && mcpServers.value.length > 0 ? mcpServers.value : undefined
-        yield* channel.call("zcode-agent", "stopSessionRuntime", lifecycleArgs(session), RUNTIME_TIMEOUT_MS)
-        // The resume is what recreates the runtime, so it is not optional and
-        // not tolerated: without it the session would stay unloaded.
-        yield* channel.call(
-          "zcode-session",
-          "resumeSession",
-          servers === undefined ? lifecycleArgs(session) : resumeArgs(session, servers),
-          RUNTIME_TIMEOUT_MS
-        )
-        // Register the conversation again, the way a reconnect does.
-        yield* resubscribeConversation(channel, session)
-        // Record the runtime only when the resume minted it: a resume that
-        // landed on a runtime another party just made leaves it without the
-        // servers, and recording it would hide that from every later Turn.
-        const after = yield* readLifecycle(channel)
-        const minted = Option.isSome(before) && Option.isSome(after) && after.value.generation > before.value.generation
-        if (servers !== undefined && minted && Option.isSome(after)) {
-          yield* rememberAssertion(servers, Option.some(after.value.generation))
-        } else {
-          yield* Ref.set(mcpAssertedRef, Option.none())
-          if (servers !== undefined && Option.isSome(before) && Option.isSome(after)) {
-            yield* log.warn(
-              `[mcp] restarting the runtime of session ${session.daemonSessionId} did not mint a new generation — it may not hold the Client's ${servers.length} MCP server(s); the next Turn replaces it`
-            )
+    const restartRuntime: ServeSession["restartRuntime"] = Effect.gen(function* () {
+      const session = yield* requireDaemonSession
+      // Reconnecting the Channel can acquire mcpPermit to restore the Client's
+      // MCP servers. Finish the reconnect before taking that permit ourselves.
+      const channel = yield* getChannel
+      yield* mcpPermit.withPermit(
+        Effect.gen(function* () {
+          // The generation of the runtime being stopped: a resume that does not
+          // mint another one did not make the runtime that now exists.
+          const before = yield* readLifecycle(channel)
+          const mcpServers = yield* Ref.get(mcpServersRef)
+          const servers = Option.isSome(mcpServers) && mcpServers.value.length > 0 ? mcpServers.value : undefined
+          yield* channel.call("zcode-agent", "stopSessionRuntime", lifecycleArgs(session), RUNTIME_TIMEOUT_MS)
+          // The resume is what recreates the runtime, so it is not optional and
+          // not tolerated: without it the session would stay unloaded.
+          yield* channel.call(
+            "zcode-session",
+            "resumeSession",
+            servers === undefined ? lifecycleArgs(session) : resumeArgs(session, servers),
+            RUNTIME_TIMEOUT_MS
+          )
+          // Register the conversation again, the way a reconnect does.
+          yield* resubscribeConversation(channel, session)
+          // Record the runtime only when the resume minted it: a resume that
+          // landed on a runtime another party just made leaves it without the
+          // servers, and recording it would hide that from every later Turn.
+          const after = yield* readLifecycle(channel)
+          const minted =
+            Option.isSome(before) && Option.isSome(after) && after.value.generation > before.value.generation
+          if (servers !== undefined && minted && Option.isSome(after)) {
+            yield* rememberAssertion(servers, Option.some(after.value.generation))
+          } else {
+            yield* Ref.set(mcpAssertedRef, Option.none())
+            if (servers !== undefined && Option.isSome(before) && Option.isSome(after)) {
+              yield* log.warn(
+                `[mcp] restarting the runtime of session ${session.daemonSessionId} did not mint a new generation — it may not hold the Client's ${servers.length} MCP server(s); the next Turn replaces it`
+              )
+            }
           }
-        }
-        yield* log.debug(`[session] restarted runtime of ${session.daemonSessionId}`)
-      })
-    )
+          yield* log.debug(`[session] restarted runtime of ${session.daemonSessionId}`)
+        })
+      )
+    })
 
     return {
       createSession,

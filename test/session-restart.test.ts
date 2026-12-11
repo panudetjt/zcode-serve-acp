@@ -48,9 +48,14 @@ interface DaemonBehaviour {
 /** Runs `body` with a real session in front of a fake daemon. */
 const run = async (
   behaviour: DaemonBehaviour,
-  body: (helpers: { session: ServeSession; calls: ServerCall[] }) => Effect.Effect<void, unknown>
+  body: (helpers: {
+    session: ServeSession
+    calls: ServerCall[]
+    restartDaemon: () => void
+  }) => Effect.Effect<void, unknown>
 ): Promise<void> => {
   const calls: ServerCall[] = []
+  let daemonPid = 1
   let subscriptions = 0
   const server = Bun.serve({
     port: 0,
@@ -96,6 +101,8 @@ const run = async (
         } else if (method === "subscribeConversationV4" && ++subscriptions > 1) {
           if (behaviour.resubscribe === "reject") refuse("subscribe refused")
           else ok({ subscribed: true })
+        } else if (method === "sendConversationCommandV4") {
+          ok({ status: "accepted" })
         } else {
           ok({})
         }
@@ -103,6 +110,7 @@ const run = async (
     }
   })
 
+  const readStatus = Effect.sync(() => ({ host: "localhost", port: server.port ?? 0, state: "ready", pid: daemonPid }))
   const prog = Effect.gen(function* () {
     const factory = yield* ServeSessionFactory
     const session = yield* factory.create(CWD, {
@@ -112,18 +120,24 @@ const run = async (
       onRequest: () => Effect.succeed(undefined),
       onClosed: () => Effect.void
     })
-    yield* body({ session, calls })
+    yield* body({
+      session,
+      calls,
+      restartDaemon: () => {
+        daemonPid += 1
+      }
+    })
     yield* session.dispose
   }).pipe(
     Effect.provide(ServeSessionFactory.layerNoDeps),
     Effect.provide(
       Layer.succeed(Daemon, {
-        connect: Effect.succeed({
-          status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        connect: Effect.map(readStatus, (status) => ({
+          status,
           token: "tok",
           wsPath: "/ws"
-        }),
-        readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+        })),
+        readStatus,
         getCapability: () => Effect.succeed("cap")
       })
     ),
@@ -200,6 +214,25 @@ describe("ServeSession restartRuntime and getDaemonSessionId", () => {
           "subscribeConversationV4"
         ])
         expect(calls.find((call) => call.method === "resumeSession")?.arg).toEqual(WORKSPACE)
+      })
+    )
+  })
+
+  test("restarts the runtime and admits the next Turn after a Daemon restart with Client MCP servers", async () => {
+    await run({}, ({ session, calls, restartDaemon }) =>
+      Effect.gen(function* () {
+        yield* session.createSession(undefined, mcpInput)
+        restartDaemon()
+
+        yield* session.restartRuntime.pipe(Effect.timeout("1 second"))
+        yield* session.sendPrompt("Continue after the interrupted tool call")
+
+        expect(calls.filter((call) => call.method === "initialize")).toHaveLength(2)
+        expect(calls.filter((call) => call.method === "resumeSession").map((call) => call.arg)).toEqual([
+          { ...WORKSPACE, mcpServers: daemonMcp },
+          { ...WORKSPACE, mcpServers: daemonMcp }
+        ])
+        expect(calls.filter((call) => call.method === "sendConversationCommandV4")).toHaveLength(1)
       })
     )
   })
