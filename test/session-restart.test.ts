@@ -1,5 +1,6 @@
 import * as BunSocket from "@effect/platform-bun/BunSocket"
-import { Cause, Effect, Exit, Layer, Option } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Option } from "effect"
+import type * as ScopeType from "effect/Scope"
 import { describe, expect, test } from "bun:test"
 import { Log } from "../src/log.ts"
 import { BridgeExit } from "../src/serve/bridge.ts"
@@ -40,7 +41,8 @@ const errorOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
 /** How the fake daemon answers the RPCs a runtime restart is made of. */
 interface DaemonBehaviour {
   stop?: "reject"
-  resume?: "reject"
+  /** "hold" parks the first resumeSession until the socket closes (the settle then fails it, like a daemon restart would). */
+  resume?: "reject" | "hold"
   resubscribe?: "reject"
   unsubscribe?: "reject"
 }
@@ -52,11 +54,19 @@ const run = async (
     session: ServeSession
     calls: ServerCall[]
     restartDaemon: () => void
-  }) => Effect.Effect<void, unknown>
+    /** Closes the server-side websocket — the way a daemon restart settles the Channel. */
+    closeChannel: () => void
+    /** Polls until the fake has seen the socket close, i.e. the Channel has settled. */
+    waitUntilChannelClosed: Effect.Effect<void>
+    /** Polls until the fake has received `n` resumeSession RPCs. */
+    waitUntilResumeCalls: (n: number) => Effect.Effect<void>
+  }) => Effect.Effect<void, unknown, ScopeType.Scope>
 ): Promise<void> => {
   const calls: ServerCall[] = []
   let daemonPid = 1
   let subscriptions = 0
+  let serverWs: import("bun").ServerWebSocket<unknown> | undefined
+  let channelClosed = false
   const server = Bun.serve({
     port: 0,
     fetch(req, server) {
@@ -65,7 +75,11 @@ const run = async (
     },
     websocket: {
       open(ws) {
+        serverWs = ws
         ws.send(encodeRpcMessage([MSG.Initialize]))
+      },
+      close() {
+        channelClosed = true
       },
       message(ws, msg) {
         const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
@@ -95,7 +109,14 @@ const run = async (
           else ok({ completed: true })
         } else if (channel === "zcode-session" && method === "resumeSession") {
           if (behaviour.resume === "reject") refuse("resume refused")
-          else ok({ ok: true })
+          else if (
+            behaviour.resume === "hold" &&
+            calls.filter((call) => call.method === "resumeSession").length === 1
+          ) {
+            // Park the reply forever: the socket settle below fails the parked
+            // call on the client side, exactly as a daemon restart would.
+            void new Promise<void>(() => {})
+          } else ok({ ok: true })
         } else if (method === "unsubscribeConversationV4" && behaviour.unsubscribe === "reject") {
           refuse("unsubscribe refused")
         } else if (method === "subscribeConversationV4" && ++subscriptions > 1) {
@@ -111,6 +132,10 @@ const run = async (
   })
 
   const readStatus = Effect.sync(() => ({ host: "localhost", port: server.port ?? 0, state: "ready", pid: daemonPid }))
+  const waitUntil = (condition: () => boolean): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      while (!condition()) yield* Effect.sleep("5 millis")
+    })
   const prog = Effect.gen(function* () {
     const factory = yield* ServeSessionFactory
     const session = yield* factory.create(CWD, {
@@ -125,7 +150,10 @@ const run = async (
       calls,
       restartDaemon: () => {
         daemonPid += 1
-      }
+      },
+      closeChannel: () => serverWs?.close(),
+      waitUntilChannelClosed: waitUntil(() => channelClosed),
+      waitUntilResumeCalls: (n) => waitUntil(() => calls.filter((call) => call.method === "resumeSession").length >= n)
     })
     yield* session.dispose
   }).pipe(
@@ -233,6 +261,49 @@ describe("ServeSession restartRuntime and getDaemonSessionId", () => {
           { ...WORKSPACE, mcpServers: daemonMcp }
         ])
         expect(calls.filter((call) => call.method === "sendConversationCommandV4")).toHaveLength(1)
+      })
+    )
+  })
+
+  test("a channel that settles while the restart permit is held fails restartRuntime with a retryable error — the retry succeeds", async () => {
+    await run({ resume: "hold" }, ({ session, calls, closeChannel, waitUntilChannelClosed, waitUntilResumeCalls }) =>
+      Effect.gen(function* () {
+        yield* session.createSession(undefined, mcpInput)
+        // Occupy the mcpPermit the way a concurrent ensureMcpServers would:
+        // a restartRuntime parked at its resume inside the permit block.
+        const holder = yield* Effect.forkScoped(session.restartRuntime)
+        yield* waitUntilResumeCalls(1)
+        // A second restart fetches its (still live) channel and then queues
+        // on the permit. yieldNow lets it reach that wait before the daemon
+        // restarts: its getChannel path has no suspension in between, so one
+        // scheduler turn is enough.
+        const contender = yield* Effect.forkScoped(session.restartRuntime)
+        yield* Effect.yieldNow
+        // The daemon restarts — the socket closes and settles the channel —
+        // while the permit is held. The settle fails the parked resume, the
+        // holder fails and frees the permit, and the contender must fail
+        // fast at the top of the block: re-running getChannel inside the
+        // permit would deadlock against replayAfterReconnect's
+        // ensureMcpServers.
+        closeChannel()
+        yield* waitUntilChannelClosed
+        expect(String(errorOf(yield* Fiber.await(contender)))).toContain(
+          "channel closed while waiting for the runtime-restart permit"
+        )
+        // The holder failed on the settled channel — the pre-existing
+        // behaviour the fail-fast refines, not a deadlock.
+        yield* Fiber.await(holder)
+        // The next attempt reconnects outside the permit (a fresh
+        // initialize) and restarts cleanly; every resume carries the
+        // Client's MCP servers — the parked one, the replay's, its own.
+        yield* session.restartRuntime
+        expect(calls.filter((call) => call.method === "initialize")).toHaveLength(2)
+        const resumes = calls.filter((call) => call.method === "resumeSession")
+        expect(resumes.map((call) => call.arg)).toEqual([
+          { ...WORKSPACE, mcpServers: daemonMcp },
+          { ...WORKSPACE, mcpServers: daemonMcp },
+          { ...WORKSPACE, mcpServers: daemonMcp }
+        ])
       })
     )
   })

@@ -1517,6 +1517,18 @@ const makeSession = <E>(
       const channel = yield* getChannel
       yield* mcpPermit.withPermit(
         Effect.gen(function* () {
+          // The channel was fetched before this wait, and a concurrent
+          // ensureMcpServers may hold the permit long enough for the daemon
+          // to restart and settle it. Re-running getChannel here would
+          // deadlock — reconnectChannel's replay calls ensureMcpServers,
+          // which needs this permit — so fail fast instead: the caller's
+          // next attempt re-runs getChannel outside the permit and
+          // reconnects there.
+          if (channel.isSettled) {
+            return yield* new SessionError({
+              message: "channel closed while waiting for the runtime-restart permit — retry restartRuntime"
+            })
+          }
           // The generation of the runtime being stopped: a resume that does not
           // mint another one did not make the runtime that now exists.
           const before = yield* readLifecycle(channel)
