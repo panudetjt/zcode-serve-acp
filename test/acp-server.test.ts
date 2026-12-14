@@ -3116,7 +3116,8 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
       }
     })
 
-    // Foreign turn (no active session/prompt) must not emit user_message or state_update
+    // Foreign turn (no active session/prompt): never emits user_message, and wraps
+    // the foreign turn in a single running -> idle state_update transition around the flushed card.
     const beforeForeign = rawUpdates(h).length
     await h.sendFrame([
       { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } },
@@ -3124,9 +3125,87 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
       { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } }
     ])
     const foreignUpdates = rawUpdates(h).slice(beforeForeign)
-    expect(foreignUpdates.some((u) => u.sessionUpdate === "user_message" || u.sessionUpdate === "state_update")).toBe(
-      false
-    )
+    expect(foreignUpdates.some((u) => u.sessionUpdate === "user_message")).toBe(false)
+    expect(foreignUpdates.map((u) => u.sessionUpdate)).toEqual(["state_update", "tool_call", "state_update"])
+    expect(foreignUpdates[0]).toEqual({ sessionUpdate: "state_update", state: "running" })
+    expect(foreignUpdates[2]).toMatchObject({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" })
+  })
+
+  test("v2 holds a multi-tool foreign wake turn in one running -> idle span instead of per-tool micro-turns", async () => {
+    const h = makeSubagentHarness()
+    await h.run(h.testServer.handle("initialize", { protocolVersion: 2 }))
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+
+    // 1. Empty idle snapshot when no foreign turn is open must not emit state_update
+    await h.sendSnapshotFrame([{ rowId: 1, kind: "turnHeader", state: "completedSuccess" }])
+    expect(rawUpdates(h).some((u) => u.sessionUpdate === "state_update")).toBe(false)
+
+    // 2. Multi-frame foreign turn: running emitted once at start, multiple tool updates stream inside it, idle emitted once at end
+    const beforeWake = rawUpdates(h).length
+    await h.sendFrame([
+      { op: "row.appended", row: { rowId: 10, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: { rowId: 11, kind: "toolCall", toolCallId: "wake_t1", toolName: "Read", status: "running" }
+      }
+    ])
+    await h.adjust(50)
+    await h.sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 11,
+          kind: "toolCall",
+          toolCallId: "wake_t1",
+          toolName: "Read",
+          status: "success",
+          output: { text: "ok" }
+        }
+      }
+    ])
+    await h.adjust(50)
+    await h.sendFrame([
+      {
+        op: "row.appended",
+        row: {
+          rowId: 12,
+          kind: "toolCall",
+          toolCallId: "wake_t2",
+          toolName: "Bash",
+          status: "success",
+          output: { text: "done" }
+        }
+      },
+      { op: "row.upserted", row: { rowId: 10, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+
+    const wakeUpdates = rawUpdates(h).slice(beforeWake)
+    expect(wakeUpdates.some((u) => u.sessionUpdate === "user_message")).toBe(false)
+    expect(wakeUpdates.filter((u) => u.sessionUpdate === "state_update")).toEqual([
+      { sessionUpdate: "state_update", state: "running" },
+      { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" }
+    ])
+    expect(wakeUpdates[0]).toEqual({ sessionUpdate: "state_update", state: "running" })
+    expect(wakeUpdates.at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" })
+
+    // 3. session/cancel, daemon fault, unloaded, and onClosed settle an open foreign turn with idle
+    await h.sendFrame([{ op: "row.appended", row: { rowId: 20, kind: "turnHeader", state: "running" } }])
+    await h.run(h.testServer.handle("session/cancel", { sessionId: created.sessionId }))
+    expect(rawUpdates(h).at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "cancelled" })
+
+    await h.sendFrame([{ op: "row.appended", row: { rowId: 21, kind: "turnHeader", state: "running" } }])
+    await h.run(h.requireHandlers().onLifecycle({ state: "faulted", error: "wake crash" }))
+    expect(rawUpdates(h).at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "error" })
+
+    await h.sendFrame([{ op: "row.appended", row: { rowId: 22, kind: "turnHeader", state: "running" } }])
+    await h.run(h.requireHandlers().onLifecycle({ state: "unloaded" }))
+    expect(rawUpdates(h).at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" })
+
+    await h.sendFrame([{ op: "row.appended", row: { rowId: 23, kind: "turnHeader", state: "running" } }])
+    await h.run(h.requireHandlers().onClosed("eof"))
+    expect(rawUpdates(h).at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" })
   })
 
   test("v2 emits idle state_update with cancelled / error stopReason on cancel, fault, and timeout", async () => {
@@ -3197,6 +3276,12 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     const p3 = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "timeout" }] })
     await h.adjust(550)
     await h.run(Fiber.await(p3))
+
+    await h.sendFrame([
+      { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } },
+      { op: "row.appended", row: { rowId: 3, kind: "assistantText", text: "wake", completed: true } },
+      { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } }
+    ])
 
     expect(rawUpdates(h).some((u) => u.sessionUpdate === "user_message" || u.sessionUpdate === "state_update")).toBe(
       false

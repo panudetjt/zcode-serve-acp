@@ -314,6 +314,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       log.debug(`[acp] ${label} emit failed: ${renderError(cause)}`)
     )
 
+  const emitRunningStateUpdate = (bridge: BridgeSession): Effect.Effect<void> =>
+    clientCaps.protocolVersion === 2
+      ? emitUpdateSafe(bridge, { sessionUpdate: "state_update", state: "running" }, "state_update(running)")
+      : Effect.void
+
   const emitTurnAccepted = (bridge: BridgeSession, messageId: string): Effect.Effect<void> => {
     if (clientCaps.protocolVersion !== 2) return Effect.void
     const resolvedId = messageId || crypto.randomUUID()
@@ -324,7 +329,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       // finalize the turn.
       yield* emitUpdateSafe(bridge, { sessionUpdate: "user_message", messageId: resolvedId }, "user_message")
       if (Option.isNone(yield* Ref.get(bridge.turn))) return
-      yield* emitUpdateSafe(bridge, { sessionUpdate: "state_update", state: "running" }, "state_update(running)")
+      yield* emitRunningStateUpdate(bridge)
     })
   }
 
@@ -835,6 +840,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         // Updates to forward verbatim; a foreign Turn's list is rewritten below
         // (its text is buffered for flushForeignText instead of streamed).
         let emitUpdates = result.updates
+        let wasForeign = false
+        let nowForeign = false
+        let hadForeignText = false
+        let foreignV2Opened = false
+        const foreignEnded = result.turnFailed || result.turnCancelled === true || result.turnComplete
         if (Option.isSome(turnNow)) {
           // An idle/unmatched snapshot from an early resync (before our turn's
           // opening turnHeader delta or row arrived) carries no progress for
@@ -862,10 +872,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         } else {
           // Outside a Turn this Bridge started, only the frames tell whether
           // the daemon is running one of its own.
-          yield* Ref.set(
-            bridge.foreignTurn,
-            result.hasActiveWork && !result.turnComplete && !result.turnFailed && result.turnCancelled !== true
-          )
+          wasForeign = yield* Ref.get(bridge.foreignTurn)
+          nowForeign = result.hasActiveWork && !foreignEnded
+          yield* Ref.set(bridge.foreignTurn, nowForeign)
           // The Client renders chunk updates only under an in-flight prompt
           // (see BridgeSession.foreignText): hold the foreign Turn's text back
           // for the end-of-Turn flush and drop its reasoning — it has no
@@ -887,6 +896,14 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             if (update.sessionUpdate === "agent_thought_chunk") continue
             emitUpdates.push(update)
           }
+          hadForeignText = foreignEnded && bridge.foreignText.length > 0
+          // Hold ACP v2's single continuation run in `running` across the whole
+          // foreign Turn instead of letting every tool update settle as its own
+          // micro-turn ("Background activity updated" <-> "Worked for Xms" loop).
+          if (!wasForeign && (nowForeign || hadForeignText)) {
+            foreignV2Opened = true
+            yield* emitRunningStateUpdate(bridge)
+          }
         }
         const at = yield* Clock.currentTimeMillis
         const deferWhileStreaming = Option.isSome(turnNow) && bridge.translator.isAssistantStreaming()
@@ -900,6 +917,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           if (!bridge.cardThrottle.shouldEmit(update, at)) {
             yield* log.debug(`[frame] coalesced ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
             continue
+          }
+          if (Option.isNone(turnNow) && !wasForeign && !foreignV2Opened && update.sessionUpdate !== "usage_update") {
+            foreignV2Opened = true
+            yield* emitRunningStateUpdate(bridge)
           }
           yield* log.debug(`[frame] emit ${update.sessionUpdate}`)
           yield* emitNotification("session/update", { sessionId: bridge.id, update })
@@ -937,8 +958,18 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         }
         // A foreign Turn's buffered text becomes its card exactly when the Turn
         // ends — complete, cancelled, or failed (a partial report beats none).
-        if (Option.isNone(turnNow) && (result.turnFailed || result.turnCancelled === true || result.turnComplete)) {
-          yield* flushForeignText(bridge)
+        if (Option.isNone(turnNow)) {
+          if (foreignEnded) {
+            yield* flushForeignText(bridge)
+          }
+          if ((wasForeign || foreignV2Opened) && !nowForeign) {
+            const foreignStopReason = result.turnFailed
+              ? "error"
+              : result.turnCancelled === true
+                ? "cancelled"
+                : "end_turn"
+            yield* emitIdleStateUpdate(bridge, foreignStopReason)
+          }
         }
         if (result.turnFailed) {
           const msg = result.errorMessage ?? "Turn execution failed in daemon"
@@ -1055,10 +1086,12 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         yield* log.debug(`[lifecycle] ${raw.slice(0, 300)}`)
         // A runtime state change ends whatever Turn the daemon was running on
         // its own.
-        yield* Ref.set(bridge.foreignTurn, false)
+        const wasForeign = yield* Ref.getAndSet(bridge.foreignTurn, false)
         bridge.foreignText = ""
+        const hasTurn = Option.isSome(yield* Ref.get(bridge.turn))
         const p = payload as { state?: string; lastError?: { message?: string; code?: string } | null; error?: string }
         if (p.state === "faulted" || p.lastError) {
+          if (!hasTurn && wasForeign) yield* emitIdleStateUpdate(bridge, "error")
           const msg = p.lastError?.message || p.error || "daemon session faulted"
           yield* failTurn(bridge, `Daemon error: ${msg}`)
           return
@@ -1070,6 +1103,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         }
         if (yield* Ref.get(bridge.recovering)) return
         if (p.state === "stopping" || p.state === "unloaded") {
+          if (!hasTurn && wasForeign) yield* emitIdleStateUpdate(bridge, "end_turn")
           yield* endTurn(bridge, "end_turn")
         }
       })
@@ -1078,11 +1112,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     (bridge: BridgeSession) =>
     (reason: string): Effect.Effect<void> =>
       Effect.gen(function* () {
-        yield* Ref.set(bridge.foreignTurn, false)
+        const wasForeign = yield* Ref.getAndSet(bridge.foreignTurn, false)
         bridge.foreignText = ""
         const turnNow = yield* Ref.get(bridge.turn)
         if (Option.isSome(turnNow) && !turnNow.value.sawUpdate) {
           yield* failTurn(bridge, `Connection closed before response: ${reason}`)
+        } else if (Option.isNone(turnNow) && wasForeign) {
+          yield* emitIdleStateUpdate(bridge, "end_turn")
         } else {
           yield* endTurn(bridge, "end_turn")
         }
@@ -1462,6 +1498,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           // the stream from here (a foreign Turn that was still ending when
           // this prompt was sent had its frames flushed or dropped above).
           bridge.foreignText = ""
+          yield* Ref.set(bridge.foreignTurn, false)
           const sendResult = yield* (
             attempt.isCompact
               ? bridge.serve.sendCompact(attempt.modelSelection, attempt.compactInstructions)
@@ -1612,6 +1649,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             log.debug(`[cancel] stop rejected: ${renderError(cause)}`)
           )
           yield* endTurn(bridge, "cancelled")
+          if (Option.isNone(yield* Ref.get(bridge.turn)) && (yield* Ref.getAndSet(bridge.foreignTurn, false))) {
+            bridge.foreignText = ""
+            yield* emitIdleStateUpdate(bridge, "cancelled")
+          }
           return {}
         }
         case "session/close":
