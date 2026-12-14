@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.2 — 2026-12-14
+
+### Bug Fixes
+- fix(acp): emit v2 user_message and state_update lifecycle notifications (3ed9b7c) — @panudetjt
+
 ## v0.7.1 — 2026-12-14
 
 ### Bug Fixes
