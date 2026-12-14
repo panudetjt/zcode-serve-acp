@@ -3476,4 +3476,121 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.debugSummary()).toBe("ops=- kinds=-")
     })
   })
+
+  describe("resync snapshot rows.window turnHeader folding", () => {
+    const snapshotFrame = (rows: unknown[]) => ({
+      wireVersion: 3,
+      kind: "complete",
+      deliveryKind: "online",
+      topic: "conversation/sess-1",
+      frame: {
+        topic: "conversation/sess-1",
+        fromSeq: 0,
+        toSeq: 5,
+        payload: {
+          kind: "snapshot",
+          snapshot: { rows: { window: rows } }
+        }
+      }
+    })
+
+    it("completes, fails, or cancels an active turn when the replayed snapshot matches activeTurnHeaderRowId", () => {
+      // 1. completedSuccess
+      const t1 = new FrameTranslator(() => {})
+      t1.startTurn()
+      t1.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 42, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      expect(t1.hasActiveTurnHeader()).toBe(true)
+      const done = t1.fold(
+        snapshotFrame([
+          { rowId: 10, kind: "turnHeader", state: "completedSuccess" },
+          { rowId: 42, kind: "turnHeader", state: "completedSuccess" }
+        ])
+      )
+      expect(done.turnComplete).toBe(true)
+      expect(done.turnFailed).toBe(false)
+      expect(done.turnCancelled).toBe(false)
+      expect(done.hasActiveWork).toBe(false)
+      expect(t1.hasForegroundTurn()).toBe(false)
+      expect(t1.hasActiveTurnHeader()).toBe(false)
+
+      // 2. failed with error message
+      const t2 = new FrameTranslator(() => {})
+      t2.startTurn()
+      t2.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 7, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      const failed = t2.fold(
+        snapshotFrame([{ rowId: 7, kind: "turnHeader", state: "failed", error: { message: "provider exploded" } }])
+      )
+      expect(failed.turnComplete).toBe(true)
+      expect(failed.turnFailed).toBe(true)
+      expect(failed.errorMessage).toBe("provider exploded")
+      expect(failed.hasActiveWork).toBe(false)
+
+      // 3. cancelled
+      const t3 = new FrameTranslator(() => {})
+      t3.startTurn()
+      t3.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [{ op: "row.appended", row: { rowId: 8, kind: "turnHeader", state: "running" } }]
+        }
+      })
+      const cancelled = t3.fold(snapshotFrame([{ rowId: 8, kind: "turnHeader", state: "cancelled" }]))
+      expect(cancelled.turnComplete).toBe(true)
+      expect(cancelled.turnCancelled).toBe(true)
+      expect(cancelled.hasActiveWork).toBe(false)
+    })
+
+    it("ignores historical turnHeader rows and keeps a still-running snapshot turn open", () => {
+      const t = new FrameTranslator(() => {})
+      t.startTurn()
+      t.setExpectedSourceCommandId("cmd-current")
+
+      // Historical completed turn with neither matching rowId nor sourceCommandId must not end current turn
+      const historyOnly = t.fold(
+        snapshotFrame([{ rowId: 1, kind: "turnHeader", sourceCommandId: "cmd-old", state: "completedSuccess" }])
+      )
+      expect(historyOnly.turnComplete).toBe(false)
+      expect(t.hasForegroundTurn()).toBe(true)
+      expect(t.hasActiveTurnHeader()).toBe(false)
+
+      // Opening turnHeader running in snapshot matches expectedSourceCommandId and tracks activeTurnHeaderRowId
+      const running = t.fold(
+        snapshotFrame([
+          { rowId: 1, kind: "turnHeader", sourceCommandId: "cmd-old", state: "completedSuccess" },
+          { rowId: 9, kind: "turnHeader", sourceCommandId: "cmd-current", state: "running" }
+        ])
+      )
+      expect(running.turnComplete).toBe(false)
+      expect(running.hasActiveWork).toBe(true)
+      expect(t.hasForegroundTurn()).toBe(true)
+      expect(t.hasActiveTurnHeader()).toBe(true)
+
+      // Subsequent snapshot while still running keeps turn open
+      const stillRunning = t.fold(snapshotFrame([{ rowId: 9, kind: "turnHeader", state: "running" }]))
+      expect(stillRunning.turnComplete).toBe(false)
+      expect(stillRunning.hasActiveWork).toBe(true)
+    })
+
+    it("completes a turn via expectedSourceCommandId when all live deltas were lost", () => {
+      const t = new FrameTranslator(() => {})
+      t.startTurn()
+      t.setExpectedSourceCommandId("cmd-0-frames")
+      const done = t.fold(
+        snapshotFrame([{ rowId: 55, kind: "turnHeader", sourceCommandId: "cmd-0-frames", state: "completedSuccess" }])
+      )
+      expect(done.turnComplete).toBe(true)
+      expect(done.hasActiveWork).toBe(false)
+      expect(t.hasForegroundTurn()).toBe(false)
+    })
+  })
 })

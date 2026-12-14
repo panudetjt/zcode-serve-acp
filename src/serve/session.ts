@@ -377,6 +377,21 @@ export interface ServeSession {
   ) => Effect.Effect<void, SessionError | RpcError | RpcTimeout | ChannelClosed>
   /** Best-effort unsubscribe once the child settles. Never fails. */
   readonly unsubscribeChild: (childSessionId: string) => Effect.Effect<void>
+  /**
+   * Liveness resync — the lost-completion heal (ACP turn hung on "Working"):
+   * re-registers the conversation subscription, which makes the daemon replay
+   * the topic's current rows (the snapshot frame's rows.window carries the
+   * turnHeader state; snapshot frames open at fromSeq 0 — zcode-protocol-v4
+   * transport.ts). The replayed header is the only witness a completion frame
+   * lost in transit still has: the translator folds it into the same turn
+   * flags a live completion would have set. A sub-second probe runs first so
+   * a silently half-open socket (the WSL2 NAT case — it never raises an OS
+   * close event) reaches the bounded reconnection instead of burning a 30s
+   * subscribe timeout; the fresh channel's own resubscription replays the
+   * same snapshot. Never fails typed: an unreachable daemon exits the Bridge
+   * so the Client's runtime recovery restarts it.
+   */
+  readonly resyncConversation: Effect.Effect<void>
   /** Retrieve the daemon session ID if already created or loaded. */
   readonly getDaemonSessionId: Effect.Effect<string | undefined>
   /**
@@ -489,6 +504,7 @@ const makeSession = <E>(
     // pump death arriving after a reconnect already landed) is ignored — it
     // must not wipe the fresh connection or notify the Client (issue #5).
     const channelGenRef = Ref.makeUnsafe(0)
+    const disposedRef = Ref.makeUnsafe(false)
 
     // ---- issue #5: watchdog, lazy reconnection, fail-fast exit -------------
     //
@@ -754,22 +770,11 @@ const makeSession = <E>(
       Effect.gen(function* () {
         if ((yield* Ref.get(subscribedRef)) === true) return
         yield* Ref.set(subscribedRef, true)
-        yield* channel.call(
-          "zcode-agent",
-          "subscribeConversationV4",
-          {
-            sessionId: daemonSessionId,
-            workspacePath: workspace.workspacePath,
-            workspaceIdentity: workspace.workspaceIdentity,
-            visibility: "foreground"
-          },
-          30_000
-        )
-        yield* log.debug(`[session] subscribed conversation ${daemonSessionId}`)
 
         // Both subscriptions share the same daemon arg and the same
         // register-on-subscribe / drain-on-dispose lifecycle; only the event
         // name, the workspace-wide filter, and the handler differ.
+        const addedDisposers: Array<Effect.Effect<void>> = []
         const registerListener = (
           event: string,
           keep: (payload: unknown) => boolean,
@@ -787,6 +792,7 @@ const makeSession = <E>(
               (payload) => (keep(payload) ? onEvent(payload) : Effect.void)
             )
             listenerDisposers.push(disposer)
+            addedDisposers.push(disposer)
           })
 
         const topic = `conversation/${daemonSessionId}`
@@ -801,6 +807,12 @@ const makeSession = <E>(
           return undefined
         }
 
+        // Register listeners BEFORE subscribeConversationV4: the daemon emits
+        // the initial `kind: "snapshot"` frame immediately during
+        // subscribeConversationV4 (zcodeAgentService.ts / observation.ts), so
+        // the EventListen registration must already be active on the channel
+        // to receive it.
+        //
         // The daemon pushes workspace-wide frames: every v4/conversation/frame
         // notification it receives is fired into the per-workspace emitter
         // (server-core.js 3.19.0:62503-62539), so frames of child conversations
@@ -834,6 +846,32 @@ const makeSession = <E>(
           },
           handlers.onLifecycle
         )
+
+        yield* channel
+          .call(
+            "zcode-agent",
+            "subscribeConversationV4",
+            {
+              sessionId: daemonSessionId,
+              workspacePath: workspace.workspacePath,
+              workspaceIdentity: workspace.workspaceIdentity,
+              visibility: "foreground"
+            },
+            30_000
+          )
+          .pipe(
+            Effect.tapError(() =>
+              Effect.gen(function* () {
+                yield* Ref.set(subscribedRef, false)
+                for (const disposer of addedDisposers) {
+                  const idx = listenerDisposers.indexOf(disposer)
+                  if (idx !== -1) listenerDisposers.splice(idx, 1)
+                  yield* disposer
+                }
+              })
+            )
+          )
+        yield* log.debug(`[session] subscribed conversation ${daemonSessionId}`)
       })
 
     const requireDaemonSession: Effect.Effect<AttachedSession, SessionError> = Effect.gen(function* () {
@@ -1223,6 +1261,7 @@ const makeSession = <E>(
     // (warned here, not propagated), and the scope close is total — so
     // dispose's error channel is `never` for every instantiation of `E`.
     const dispose: Effect.Effect<void> = Effect.gen(function* () {
+      yield* Ref.set(disposedRef, true)
       for (const childId of [...childTopics]) {
         yield* unsubscribeChild(childId)
       }
@@ -1395,6 +1434,50 @@ const makeSession = <E>(
       yield* subscribeConversation(session.daemonSessionId, session.workspace, channel).pipe(
         Effect.tapError(() => Ref.set(subscribedRef, false))
       )
+    })
+
+    /**
+     * The liveness resync (see the ServeSession doc comment). The probe first:
+     * on the silently half-open socket the resubscribe's subscribe call would
+     * only time out after 30s, while the 900ms probe failure lands in the
+     * bounded reconnection immediately — and the fresh channel's
+     * replayAfterReconnect re-subscribes anyway, so the resubscribe below then
+     * merely normalizes the subscription state. A resubscribe failure on a
+     * live-looking channel means the daemon refused the route; reconnecting
+     * gives the subscription one more (bounded) chance before the exit.
+     */
+    const resyncConversation: Effect.Effect<void> = Effect.gen(function* () {
+      if (yield* Ref.get(disposedRef)) return
+      const session = yield* Ref.get(sessionRef)
+      if (Option.isNone(session)) return
+      const epochBefore = yield* Ref.get(connectionEpoch)
+      yield* tolerate(preflight, (cause) =>
+        log.debug(`[session] resync preflight failed (continuing): ${renderError(cause)}`)
+      )
+      if (yield* Ref.get(disposedRef)) return
+      if ((yield* Ref.get(connectionEpoch)) !== epochBefore && (yield* Ref.get(subscribedRef))) {
+        yield* log.debug("[session] conversation resynced via channel reconnect")
+        return
+      }
+      const got = yield* Effect.result(getChannel)
+      if (yield* Ref.get(disposedRef)) return
+      if (Result.isFailure(got)) {
+        yield* log.warn(
+          `[session] conversation resync has no channel (${renderError(got.failure)}) — reconnecting so a fresh subscription replays the current rows`
+        )
+        yield* reconnectChannel
+        return
+      }
+      const outcome = yield* Effect.result(resubscribeConversation(got.success, session.value))
+      if (Result.isSuccess(outcome)) {
+        yield* log.debug("[session] conversation resynced — the daemon replays its current rows")
+        return
+      }
+      if (yield* Ref.get(disposedRef)) return
+      yield* log.warn(
+        `[session] conversation resync failed (${renderError(outcome.failure)}) — reconnecting so a fresh subscription replays them`
+      )
+      yield* reconnectChannel
     })
 
     /**
@@ -1612,6 +1695,7 @@ const makeSession = <E>(
       listSubagents,
       subscribeChild,
       unsubscribeChild,
+      resyncConversation,
       getDaemonSessionId,
       restartRuntime,
       dispose

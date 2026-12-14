@@ -48,8 +48,11 @@ function makeTestClockRun(): {
 
 function makeSubagentHarness(opts?: {
   subagentWakeGraceMs?: number
+  staleFrameMs?: number
+  turnTimeoutMs?: number
   listSubagents?: () => Effect.Effect<SubagentsSnapshot, SessionError>
   subscribeChild?: (id: string) => Effect.Effect<void, SessionError>
+  onResync?: () => Effect.Effect<void>
   deadStreamProbe?: DeadStreamProbe["Service"]
 }) {
   const { run, adjust } = makeTestClockRun()
@@ -63,6 +66,7 @@ function makeSubagentHarness(opts?: {
     ended: { total: 0, items: [] }
   }
   const promptStarted = Latch.makeUnsafe()
+  const resyncs: number[] = []
   const mockSession: ServeSession = {
     createSession: () =>
       Effect.succeed({ daemonSessionId: "daemon-bg", models: sampleModels, skills: [], raw: undefined }),
@@ -87,6 +91,10 @@ function makeSubagentHarness(opts?: {
       Effect.sync(() => {
         unsubscribed.push(id)
       }),
+    resyncConversation: Effect.gen(function* () {
+      resyncs.push(resyncs.length + 1)
+      if (opts?.onResync !== undefined) yield* opts.onResync()
+    }),
     getDaemonSessionId: Effect.succeed("daemon-bg"),
     restartRuntime: Effect.void,
     dispose: Effect.void
@@ -107,6 +115,8 @@ function makeSubagentHarness(opts?: {
     clientRequest: () => Effect.fail(new ClientRequestError({ message: "no client" })),
     fallbackModels: Effect.succeed(sampleModels),
     subagentWakeGraceMs: opts?.subagentWakeGraceMs ?? 80,
+    ...(opts?.staleFrameMs !== undefined ? { staleFrameMs: opts.staleFrameMs } : {}),
+    ...(opts?.turnTimeoutMs !== undefined ? { turnTimeoutMs: opts.turnTimeoutMs } : {}),
     ...(opts?.deadStreamProbe !== undefined ? { deadStreamProbe: opts.deadStreamProbe } : {})
   })
   const requireHandlers = (): SessionHandlers<unknown> => {
@@ -117,6 +127,22 @@ function makeSubagentHarness(opts?: {
     run(requireHandlers().onConversationFrame({ payload: { kind: "deltas", deltas } }))
   const sendChildFrame = (childId: string, deltas: unknown[]) =>
     run(requireHandlers().onChildFrame(childId, { payload: { kind: "deltas", deltas } }))
+  /** A daemon subscribe snapshot frame — rows.window replayed from fromSeq 0. */
+  const sendSnapshotFrame = (rows: unknown[]) =>
+    run(
+      requireHandlers().onConversationFrame({
+        wireVersion: 3,
+        kind: "complete",
+        deliveryKind: "online",
+        topic: "conversation/daemon-bg",
+        frame: {
+          topic: "conversation/daemon-bg",
+          fromSeq: 0,
+          toSeq: 1,
+          payload: { kind: "snapshot", snapshot: { rows: { window: rows } } }
+        }
+      })
+    )
   /** Fork session/prompt and wait until it reaches sendPrompt (past startTurn). */
   const runPrompt = (args: { sessionId: string } & Record<string, unknown>) => {
     promptStarted.closeUnsafe()
@@ -130,8 +156,10 @@ function makeSubagentHarness(opts?: {
     notifications,
     subscribed,
     unsubscribed,
+    resyncs,
     sendFrame,
     sendChildFrame,
+    sendSnapshotFrame,
     sessionUpdates,
     requireHandlers,
     run,
@@ -2715,6 +2743,7 @@ describe("AcpServer Effect handler", () => {
       listSubagents: () => Effect.succeed({ revision: 0, running: [], ended: { total: 0, items: [] } }),
       subscribeChild: () => Effect.void,
       unsubscribeChild: () => Effect.void,
+      resyncConversation: Effect.void,
       getDaemonSessionId: Effect.succeed("daemon-compact"),
       restartRuntime: Effect.void,
       dispose: Effect.void
@@ -2890,5 +2919,153 @@ describe("AcpServer Effect handler", () => {
       { sessionUpdate: "tool_call", toolCallId: "compact_cmp-v1", status: "in_progress" },
       { sessionUpdate: "tool_call_update", toolCallId: "compact_cmp-v1", status: "completed" }
     ])
+  })
+})
+
+describe("AcpServer liveness watchdog (lost-completion heal)", () => {
+  test("resyncs after staleFrameMs of silence and completes the turn from the replayed snapshot", async () => {
+    let handlersRef: SessionHandlers<unknown> | undefined
+    const h = makeSubagentHarness({
+      staleFrameMs: 500,
+      onResync: () =>
+        handlersRef!
+          .onConversationFrame({
+            wireVersion: 3,
+            kind: "complete",
+            deliveryKind: "online",
+            topic: "conversation/daemon-bg",
+            frame: {
+              topic: "conversation/daemon-bg",
+              fromSeq: 0,
+              toSeq: 3,
+              payload: {
+                kind: "snapshot",
+                snapshot: {
+                  rows: {
+                    window: [{ rowId: 42, kind: "turnHeader", state: "completedSuccess" }]
+                  }
+                }
+              }
+            }
+          })
+          .pipe(Effect.ignore)
+    })
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    handlersRef = h.requireHandlers()
+    const promptFiber = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "go" }] })
+
+    await h.sendFrame([
+      { op: "row.appended", row: { rowId: 42, kind: "turnHeader", state: "running" } },
+      { op: "row.appended", row: { rowId: 43, kind: "assistantMessage", text: "done!" } }
+    ])
+
+    // Advance 300ms (< 500ms): no resync yet, turn still open
+    await h.adjust(300)
+    expect(h.resyncs).toHaveLength(0)
+
+    // Advance past 500ms silence: liveness fires resyncConversation, snapshot ends turn
+    await h.adjust(250)
+    const result = (await h.run(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+    expect(h.resyncs).toEqual([1])
+  })
+
+  test("keeps the prompt open when the resync snapshot shows the turn is still running", async () => {
+    let handlersRef: SessionHandlers<unknown> | undefined
+    const h = makeSubagentHarness({
+      staleFrameMs: 500,
+      onResync: () =>
+        handlersRef!
+          .onConversationFrame({
+            wireVersion: 3,
+            kind: "complete",
+            deliveryKind: "online",
+            topic: "conversation/daemon-bg",
+            frame: {
+              topic: "conversation/daemon-bg",
+              fromSeq: 0,
+              toSeq: 2,
+              payload: {
+                kind: "snapshot",
+                snapshot: {
+                  rows: {
+                    window: [{ rowId: 77, kind: "turnHeader", state: "running" }]
+                  }
+                }
+              }
+            }
+          })
+          .pipe(Effect.ignore)
+    })
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    handlersRef = h.requireHandlers()
+    const promptFiber = await h.runPrompt({
+      sessionId: created.sessionId,
+      prompt: [{ type: "text", text: "slow tool" }]
+    })
+
+    await h.sendFrame([{ op: "row.appended", row: { rowId: 77, kind: "turnHeader", state: "running" } }])
+
+    // Silence triggers resync, but snapshot says running -> prompt must stay open
+    await h.adjust(550)
+    expect(h.resyncs).toEqual([1])
+    expect(promptFiber.pollUnsafe()).toBeUndefined()
+
+    // Real completion frame eventually arrives
+    await h.sendFrame([{ op: "row.upserted", row: { rowId: 77, kind: "turnHeader", state: "completedSuccess" } }])
+    const result = (await h.run(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+
+    // No extra resync after turn ended
+    await h.adjust(1000)
+    expect(h.resyncs).toEqual([1])
+  })
+
+  test("an unmatched resync snapshot does not disarm initialGuard when no turn frames arrived", async () => {
+    let handlersRef: SessionHandlers<unknown> | undefined
+    const h = makeSubagentHarness({
+      staleFrameMs: 400,
+      turnTimeoutMs: 1000,
+      onResync: () =>
+        handlersRef!
+          .onConversationFrame({
+            wireVersion: 3,
+            kind: "complete",
+            deliveryKind: "online",
+            topic: "conversation/daemon-bg",
+            frame: {
+              topic: "conversation/daemon-bg",
+              fromSeq: 0,
+              toSeq: 1,
+              payload: {
+                kind: "snapshot",
+                snapshot: {
+                  rows: {
+                    window: [{ rowId: 1, kind: "turnHeader", sourceCommandId: "older-turn", state: "completedSuccess" }]
+                  }
+                }
+              }
+            }
+          })
+          .pipe(Effect.ignore)
+    })
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    handlersRef = h.requireHandlers()
+    const promptFiber = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "dead" }] })
+
+    // 400ms -> resync runs and receives unmatched snapshot
+    await h.adjust(450)
+    expect(h.resyncs).toEqual([1])
+
+    // Advancing past turnTimeoutMs (1000ms total) still fires initialGuard timeout
+    await h.adjust(600)
+    const exit = await h.run(Fiber.await(promptFiber))
+    expect(exit._tag).toBe("Failure")
   })
 })

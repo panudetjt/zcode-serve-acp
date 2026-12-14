@@ -102,6 +102,15 @@ interface BridgeSession {
   foreignSeq: number
   /** A runtime restart this Bridge asked for is in progress: the lifecycle events it causes are expected. */
   readonly recovering: Ref.Ref<boolean>
+  /**
+   * Clock time of the last frame this session saw from the daemon — any
+   * conversation frame, child frame, or lifecycle event. The turn's silence
+   * watchdog reads it: a long idle stretch with the turn still open is the
+   * signature of a lost completion frame (the daemon stops emitting the
+   * moment its turn ends), and triggers the conversation resync whose
+   * replayed snapshot rows carry the authoritative turnHeader state.
+   */
+  lastFrameAt: number
 }
 
 /** What one attempt of a `session/prompt` sends to the daemon. */
@@ -117,6 +126,11 @@ interface TurnState {
   readonly deferred: Deferred.Deferred<string, AcpMethodError>
   sawUpdate: boolean
   initialGuard?: Fiber.Fiber<void, never>
+  /**
+   * The silence watchdog (lost-completion heal) — see the fork in
+   * `session/prompt`. Interrupted by stopFibers with every other end path.
+   */
+  liveness?: Fiber.Fiber<void, never>
   /** The prompt of this Turn — what a transparent retry re-sends. */
   readonly attempt: PromptAttempt
   /** The assistant showed something (text, thought, tool call): a retry would repeat it. */
@@ -165,6 +179,14 @@ export interface AcpServerDeps {
    * arrived within it. Injectable so tests don't wait out the real 180s.
    */
   readonly turnTimeoutMs?: number
+  /**
+   * Frame-silence bound in ms — when a turn has been open this long with no
+   * daemon frame at all, the Bridge resyncs the conversation (the daemon
+   * replays its current rows; the turnHeader state ends the turn if the
+   * daemon's turn already finished and the completion frame was lost in
+   * transit). Injectable so tests don't wait out the real 90s.
+   */
+  readonly staleFrameMs?: number
   /**
    * Grace window in ms after the last background subagent settles while no
    * wake Turn has started yet. Injectable so tests don't wait out the real 5s.
@@ -215,6 +237,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const wslDistro = deps.wslDistro ?? envWslDistro
   const turnTimeoutMs = deps.turnTimeoutMs ?? 180_000
   const subagentWakeGraceMs = deps.subagentWakeGraceMs ?? 5_000
+  const staleFrameMs = deps.staleFrameMs ?? 90_000
 
   const getSession = (sessionId: string): Effect.Effect<BridgeSession, AcpMethodError> =>
     Effect.gen(function* () {
@@ -243,6 +266,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       }
       if (state.initialGuard !== undefined) {
         yield* Fiber.interrupt(state.initialGuard)
+      }
+      if (state.liveness !== undefined) {
+        yield* Fiber.interrupt(state.liveness)
       }
       // The Turn is over: no runtime restart is pending any more and, whatever
       // was running, the session's active Turn was this one.
@@ -438,6 +464,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       if (Exit.isFailure(sent)) {
         return yield* failTurn(bridge, `Auto-continuation failed: ${renderError(Cause.squash(sent.cause))}`)
       }
+      bridge.lastFrameAt = yield* Clock.currentTimeMillis
+      bridge.translator.setExpectedSourceCommandId(sent.value.inputId)
       yield* log.debug(`[dead-stream] continuation sent (inputId=${sent.value.inputId})`)
     }).pipe(
       // Detached (like recoverAndRetry): nothing else observes a defect here,
@@ -552,6 +580,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       if (Exit.isFailure(sent)) {
         return yield* failTurn(bridge, String(Cause.squash(sent.cause)))
       }
+      bridge.lastFrameAt = yield* Clock.currentTimeMillis
+      bridge.translator.setExpectedSourceCommandId(sent.value.inputId)
       yield* log.debug(`[orphan-heal] turn retried (inputId=${sent.value.inputId})`)
     }).pipe(
       // Detached: nothing else observes a defect here, and the prompt must not
@@ -735,10 +765,25 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     }
   }
 
+  const isSnapshotOnlyFrame = (payload: unknown): boolean => {
+    if (typeof payload !== "object" || payload === null) return false
+    const top = payload as Record<string, unknown>
+    const frame =
+      typeof top.frame === "object" && top.frame !== null ? (top.frame as Record<string, unknown>) : undefined
+    const inner =
+      frame !== undefined && typeof frame.payload === "object" && frame.payload !== null
+        ? (frame.payload as Record<string, unknown>)
+        : typeof top.payload === "object" && top.payload !== null
+          ? (top.payload as Record<string, unknown>)
+          : undefined
+    return inner?.kind === "snapshot"
+  }
+
   const onConversationFrame =
     (bridge: BridgeSession) =>
     (payload: unknown): Effect.Effect<void, PlatformError> =>
       Effect.gen(function* () {
+        bridge.lastFrameAt = yield* Clock.currentTimeMillis
         yield* log.debug(`[frame] in: ${JSON.stringify(payload).slice(0, 160)}`)
         if (dumpFrames) {
           const dumped = yield* Ref.get(bridge.dumpRef)
@@ -756,7 +801,21 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         // (its text is buffered for flushForeignText instead of streamed).
         let emitUpdates = result.updates
         if (Option.isSome(turnNow)) {
-          turnNow.value.sawUpdate = true
+          // An idle/unmatched snapshot from an early resync (before our turn's
+          // opening turnHeader delta or row arrived) carries no progress for
+          // this turn — keep sawUpdate false so initialGuard still fires if
+          // the daemon never responds.
+          const snapshotUnmatched =
+            isSnapshotOnlyFrame(payload) &&
+            !bridge.translator.hasActiveTurnHeader() &&
+            result.updates.length === 0 &&
+            (result.pendingInteractions?.length ?? 0) === 0 &&
+            !result.turnComplete &&
+            !result.turnFailed &&
+            result.turnCancelled !== true
+          if (!snapshotUnmatched) {
+            turnNow.value.sawUpdate = true
+          }
           if (
             turnNow.value.continuationPending &&
             (result.updates.length > 0 || result.hasActiveWork || result.assistantSettled)
@@ -919,6 +978,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     (bridge: BridgeSession) =>
     (childSessionId: string, payload: unknown): Effect.Effect<void, PlatformError> =>
       Effect.gen(function* () {
+        bridge.lastFrameAt = yield* Clock.currentTimeMillis
         yield* log.debug(`[child-frame] ${childSessionId}: ${JSON.stringify(payload).slice(0, 120)}`)
         const result = bridge.translator.foldChild(childSessionId, payload)
         if (result.updates.length === 0) return
@@ -955,6 +1015,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     (bridge: BridgeSession) =>
     (payload: unknown): Effect.Effect<void> =>
       Effect.gen(function* () {
+        bridge.lastFrameAt = yield* Clock.currentTimeMillis
         const raw = JSON.stringify(payload)
         yield* log.debug(`[lifecycle] ${raw.slice(0, 300)}`)
         // A runtime state change ends whatever Turn the daemon was running on
@@ -1134,7 +1195,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         foreignTurn: Ref.makeUnsafe(false),
         foreignText: "",
         foreignSeq: 0,
-        recovering: Ref.makeUnsafe(false)
+        recovering: Ref.makeUnsafe(false),
+        lastFrameAt: yield* Clock.currentTimeMillis
       }
       const serve = yield* deps.sessions.create(cwd, {
         onConversationFrame: onConversationFrame(bridge),
@@ -1370,6 +1432,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
               ? bridge.serve.sendCompact(attempt.modelSelection, attempt.compactInstructions)
               : bridge.serve.sendPrompt(attempt.prompt, attempt.modelSelection, attempt.attachments)
           ).pipe(Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message })))
+          bridge.lastFrameAt = yield* Clock.currentTimeMillis
+          bridge.translator.setExpectedSourceCommandId(sendResult.inputId)
           // Turn lifecycle: the Deferred is completed from frame handlers.
           const state: TurnState = {
             deferred: Deferred.makeUnsafe<string, AcpMethodError>(),
@@ -1410,6 +1474,36 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             })
           )
           yield* log.debug(`[prompt] turn started (inputId=${sendResult.inputId})`)
+          // Silence watchdog (the lost-completion hang, live incident
+          // sess_822a0372 14 ธ.ค. 2026): once a frame has been seen, every
+          // end path but the completion frame itself is guarded by the same
+          // translator state that frame was supposed to clear — so a
+          // completion lost in transit (a silently half-open socket, a
+          // dropped frame — the daemon stops emitting the moment its turn
+          // ends) parks the prompt on "Working" forever. After staleFrameMs
+          // with no daemon frame at all, resync the conversation: the daemon
+          // replays its current rows and the turnHeader state in them ends
+          // the turn here exactly like a live completion frame — while a
+          // still-running turn is folded as running and left alone, which
+          // makes the resync safe mid-turn (long-silent tool runs included).
+          // The resync runs detached so an endTurn landing mid-resync (the
+          // healed snapshot's own doing) cannot interrupt it half-done.
+          state.liveness = yield* Effect.forkScoped(
+            Effect.gen(function* () {
+              while (true) {
+                const idleFor = (yield* Clock.currentTimeMillis) - bridge.lastFrameAt
+                if (idleFor < staleFrameMs) {
+                  yield* Effect.sleep(staleFrameMs - idleFor)
+                  continue
+                }
+                yield* log.warn(
+                  `[acp] no daemon frame for ${Math.round(idleFor / 1000)}s with the turn still open — resyncing the conversation for the daemon's turn state`
+                )
+                yield* Effect.forkDetach(bridge.serve.resyncConversation)
+                yield* Effect.sleep(staleFrameMs)
+              }
+            })
+          )
           const stopReason = yield* Deferred.await(state.deferred)
           yield* log.debug(`[prompt] turn promise resolved (${stopReason})`)
           return {

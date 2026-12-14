@@ -116,6 +116,7 @@ const makeFixture = (script: SessionScript = {}, depsOverride: Partial<AcpServer
     listSubagents: () => Effect.succeed({ revision: 0, running: [], ended: { total: 0, items: [] } }),
     subscribeChild: () => Effect.void,
     unsubscribeChild: () => Effect.void,
+    resyncConversation: Effect.void,
     getDaemonSessionId: Effect.succeed(script.daemonSessionId),
     restartRuntime: Effect.gen(function* () {
       restarts++

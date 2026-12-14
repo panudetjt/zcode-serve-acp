@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import * as BunSocket from "@effect/platform-bun/BunSocket"
-import { Deferred, Effect, Fiber, Layer } from "effect"
+import { Deferred, Effect, Fiber, Latch, Layer } from "effect"
 import { Log } from "../src/log.ts"
 import { BridgeExit } from "../src/serve/bridge.ts"
 import { Daemon } from "../src/serve/daemon.ts"
@@ -1331,6 +1331,230 @@ describe("ServeSession teardown edge", () => {
       // The channel is settled now: a second dispose must not stop again.
       yield* attached.dispose
       expect(serverCalls.filter((method) => method === "stopSessionRuntime").length).toBe(1)
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("resyncConversation registers frame listener before subscribeConversationV4 and delivers snapshot; no-op after dispose", async () => {
+    let framesListenId: number | undefined
+    let subscribeCount = 0
+    let unsubscribeCount = 0
+    const receivedFrames: unknown[] = []
+    const order: string[] = []
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          const type = decoded.header[0]
+          const id = decoded.header[1] as number
+
+          if (type === MSG.EventListen) {
+            const eventName = decoded.header[3] as string
+            order.push(`listen:${eventName}`)
+            if (eventName === "onDynamicConversationFrame") {
+              framesListenId = id
+            }
+            return
+          }
+          if (type === MSG.EventDispose) {
+            if (id === framesListenId) framesListenId = undefined
+            return
+          }
+          if (type !== MSG.Promise) return
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          order.push(`call:${method}`)
+          if (channel === "project" && method === "saveProject") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "p-resync" } }))
+          } else if (channel === "zcode-session" && method === "createSession") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-resync" }))
+          } else if (channel === "zcode-agent" && method === "helloConversationV4") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { hello: true }))
+          } else if (channel === "zcode-agent" && method === "unsubscribeConversationV4") {
+            unsubscribeCount += 1
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          } else if (channel === "zcode-agent" && method === "subscribeConversationV4") {
+            subscribeCount += 1
+            // Emit the snapshot DURING subscribeConversationV4 (before PromiseSuccess),
+            // matching real daemon behavior: requires EventListen to already be active.
+            if (framesListenId !== undefined) {
+              ws.send(
+                encodeRpcMessage([MSG.EventFire, framesListenId], {
+                  topic: "conversation/sess-resync",
+                  frame: {
+                    topic: "conversation/sess-resync",
+                    fromSeq: 0,
+                    toSeq: subscribeCount,
+                    payload: { kind: "snapshot", snapshot: { seq: subscribeCount, rows: { window: [] } } }
+                  }
+                })
+              )
+            }
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { subscribed: true }))
+          } else {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const firstFrame = Latch.makeUnsafe()
+      const secondFrame = Latch.makeUnsafe()
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/resync", {
+        onConversationFrame: (payload) =>
+          Effect.sync(() => {
+            receivedFrames.push(payload)
+            if (receivedFrames.length === 1) firstFrame.openUnsafe()
+            if (receivedFrames.length === 2) secondFrame.openUnsafe()
+          }),
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+      // createSession forks subscribeConversation detached: wait for the initial snapshot delivery.
+      yield* firstFrame.await.pipe(Effect.timeout("2 seconds"))
+      expect(subscribeCount).toBe(1)
+      expect(receivedFrames).toHaveLength(1)
+      expect(order.indexOf("listen:onDynamicConversationFrame")).toBeLessThan(
+        order.indexOf("call:subscribeConversationV4")
+      )
+
+      // Resync unsubscribes, registers fresh listener before subscribeConversationV4, and receives snapshot 2
+      yield* session.resyncConversation
+      yield* secondFrame.await.pipe(Effect.timeout("2 seconds"))
+      expect(unsubscribeCount).toBe(1)
+      expect(subscribeCount).toBe(2)
+      expect(receivedFrames).toHaveLength(2)
+
+      // After dispose, resyncConversation is a safe no-op
+      yield* session.dispose
+      yield* session.resyncConversation
+      expect(subscribeCount).toBe(2)
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("resyncConversation reconnects once when preflight fails without double-subscribing", async () => {
+    let connections = 0
+    let subscribeCount = 0
+    let dropOnSecondHello = false
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          connections += 1
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          if (decoded.header[0] !== MSG.Promise) return
+          const id = decoded.header[1] as number
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          if (channel === "project" && method === "saveProject") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "p-reconn" } }))
+          } else if (channel === "zcode-session" && method === "createSession") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-reconn" }))
+          } else if (channel === "zcode-agent" && method === "helloConversationV4") {
+            if (dropOnSecondHello) {
+              dropOnSecondHello = false
+              ws.close()
+              return
+            }
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { hello: true }))
+          } else if (channel === "zcode-agent" && method === "subscribeConversationV4") {
+            subscribeCount += 1
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { subscribed: true }))
+          } else {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/resync-reconn", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+      expect(connections).toBe(1)
+      expect(subscribeCount).toBe(1)
+
+      // Next preflight fails (socket drops mid-hello): reconnects and replayAfterReconnect subscribes once
+      dropOnSecondHello = true
+      yield* session.resyncConversation
+      expect(connections).toBe(2)
+      expect(subscribeCount).toBe(2)
+      yield* session.dispose
     }).pipe(
       Effect.provide(ServeSessionFactory.layerNoDeps),
       Effect.provide(Layer.succeed(Daemon, mockDaemon)),

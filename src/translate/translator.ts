@@ -372,6 +372,8 @@ export class FrameTranslator {
   private foregroundTurnActive = false
   /** Row id of the active foreground turnHeader, used to ignore mid-turn upserts of the same turn. */
   private activeTurnHeaderRowId?: number
+  /** Prompt commandId (`inputId`) for the active Turn — fallback match on snapshot resync if the opening turnHeader delta was lost. */
+  private expectedSourceCommandId?: string
   /** Count of completed foreground turns with no subagent delivery; reset by startTurn. */
   private stalledTurnCompletions = 0
   /** Whether the current foreground turn has already delivered at least one background subagent result. */
@@ -406,9 +408,77 @@ export class FrameTranslator {
     this.undeliveredSubagentKeys.clear()
     this.foregroundTurnActive = true
     this.activeTurnHeaderRowId = undefined
+    this.expectedSourceCommandId = undefined
     this.stalledTurnCompletions = 0
     this.deliveredInCurrentTurn = false
     this.wakeTurnOpen = false
+  }
+
+  setExpectedSourceCommandId(commandId: string): void {
+    this.expectedSourceCommandId = commandId
+  }
+
+  hasActiveTurnHeader(): boolean {
+    return this.activeTurnHeaderRowId !== undefined
+  }
+
+  /**
+   * Apply one turnHeader row to the translator's lifecycle state — the shared
+   * machine for live `row.upserted` deltas and the resync snapshot's replayed
+   * rows window (see fold). Mutates the translator like the delta path always
+   * has; the fold-local flags come back as the return value for the call site
+   * to merge. `sawUserInput` feeds the wake-turn latch exactly like the delta
+   * path.
+   */
+  private foldTurnHeader(
+    row: Row,
+    updates: AcpUpdate[],
+    sawUserInput: boolean
+  ): { running: boolean; complete: boolean; failed: boolean; cancelled: boolean; errorMessage?: string } {
+    const state = (str(row.raw, "state") ?? "").toLowerCase()
+    this.turnHeaderState = state
+    if (state.includes("fail") || state.includes("error")) {
+      this.assistantStreamRowId = undefined
+      this.flushPendingThought(updates)
+      this.turnPhase = undefined
+      this.pendingInteractionsCount = 0
+      this.completeForegroundTurn()
+      return {
+        running: false,
+        complete: true,
+        failed: true,
+        cancelled: false,
+        errorMessage: str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
+      }
+    }
+    if (state.includes("interrupt") || state.includes("cancel")) {
+      this.assistantStreamRowId = undefined
+      this.flushPendingThought(updates)
+      this.turnPhase = undefined
+      this.pendingInteractionsCount = 0
+      this.completeForegroundTurn()
+      return { running: false, complete: true, failed: false, cancelled: true }
+    }
+    if (state.includes("complete") || state.includes("success") || state.includes("done")) {
+      this.assistantStreamRowId = undefined
+      this.flushPendingThought(updates)
+      this.turnPhase = undefined
+      this.pendingInteractionsCount = 0
+      this.completeForegroundTurn()
+      return { running: false, complete: true, failed: false, cancelled: false }
+    }
+    if (state.includes("running") || state.includes("start")) {
+      const wasActive = this.foregroundTurnActive
+      const prevHeaderId = this.activeTurnHeaderRowId
+      this.turnHeaderState = "running"
+      this.foregroundTurnActive = true
+      this.activeTurnHeaderRowId = row.rowId
+      if (!sawUserInput && (!wasActive || (prevHeaderId !== undefined && row.rowId !== prevHeaderId))) {
+        this.wakeTurnOpen = true
+      }
+      return { running: true, complete: false, failed: false, cancelled: false }
+    }
+    return { running: false, complete: false, failed: false, cancelled: false }
   }
 
   /**
@@ -421,6 +491,7 @@ export class FrameTranslator {
     this.foregroundTurnActive = false
     this.wakeTurnOpen = false
     this.activeTurnHeaderRowId = undefined
+    this.expectedSourceCommandId = undefined
     const delivered = this.deliveredInCurrentTurn
     this.deliveredInCurrentTurn = false
     if (delivered) return
@@ -789,6 +860,36 @@ export class FrameTranslator {
         }
       }
       this.updateBackgroundWorks(arr(envelope.snapshot, "backgroundWorks"), false)
+      // A subscription's first frame is the topic snapshot (`kind: "snapshot"`,
+      // payload.snapshot.rows.window — zcode-protocol-v4 transport.ts; snapshot
+      // frames open at fromSeq 0). The replayed turnHeader state is the ground
+      // truth a lost completion frame no longer carries: the ACP layer's
+      // silence watchdog re-subscribes after long frame silence, and this fold
+      // turns the replayed header into the same flags the live deltas would
+      // have set. Guarded to the header row this turn is tracking — history
+      // rows (older turns' own rowIds, and every row seen before startTurn
+      // cleared the tracker) must not end the current turn.
+      for (const item of arr(recAt(envelope.snapshot, "rows"), "window") ?? []) {
+        const row = readRow(item)
+        if (row === undefined || row.kind !== "turnHeader") continue
+        const matchesTrackedHeader =
+          this.activeTurnHeaderRowId !== undefined
+            ? this.activeTurnHeaderRowId === row.rowId
+            : this.expectedSourceCommandId !== undefined &&
+              str(row.raw, "sourceCommandId") === this.expectedSourceCommandId
+        if (!matchesTrackedHeader) continue
+        const outcome = this.foldTurnHeader(row, updates, false)
+        if (outcome.complete) {
+          turnComplete = true
+          this.activeWorksCount = 0
+          this.activeItemIds.clear()
+          if (outcome.failed) {
+            turnFailed = true
+            errorMessage = outcome.errorMessage
+          }
+          if (outcome.cancelled) turnCancelled = true
+        }
+      }
     }
 
     const deltas = envelope?.deltas ?? []
@@ -1087,42 +1188,15 @@ export class FrameTranslator {
       this.rowKind.set(rowId, kind)
 
       if (kind === "turnHeader") {
-        const state = (str(row.raw, "state") ?? "").toLowerCase()
-        this.turnHeaderState = state
-        if (state.includes("fail") || state.includes("error")) {
-          this.assistantStreamRowId = undefined
-          this.flushPendingThought(updates)
+        const outcome = this.foldTurnHeader(row, updates, sawUserInput)
+        if (outcome.running) supersedeTerminalFlags()
+        if (outcome.complete) {
           turnComplete = true
-          turnFailed = true
-          this.turnPhase = undefined
-          this.pendingInteractionsCount = 0
-          this.completeForegroundTurn()
-          errorMessage = str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
-        } else if (state.includes("interrupt") || state.includes("cancel")) {
-          this.assistantStreamRowId = undefined
-          this.flushPendingThought(updates)
-          turnComplete = true
-          turnCancelled = true
-          this.turnPhase = undefined
-          this.pendingInteractionsCount = 0
-          this.completeForegroundTurn()
-        } else if (state.includes("complete") || state.includes("success") || state.includes("done")) {
-          this.assistantStreamRowId = undefined
-          this.flushPendingThought(updates)
-          turnComplete = true
-          this.turnPhase = undefined
-          this.pendingInteractionsCount = 0
-          this.completeForegroundTurn()
-        } else if (state.includes("running") || state.includes("start")) {
-          supersedeTerminalFlags()
-          const wasActive = this.foregroundTurnActive
-          const prevHeaderId = this.activeTurnHeaderRowId
-          this.turnHeaderState = "running"
-          this.foregroundTurnActive = true
-          this.activeTurnHeaderRowId = rowId
-          if (!sawUserInput && (!wasActive || (prevHeaderId !== undefined && rowId !== prevHeaderId))) {
-            this.wakeTurnOpen = true
+          if (outcome.failed) {
+            turnFailed = true
+            errorMessage = outcome.errorMessage
           }
+          if (outcome.cancelled) turnCancelled = true
         }
         continue
       }
