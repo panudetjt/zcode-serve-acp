@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.3 — 2026-12-14
+
+### Bug Fixes
+- fix(acp): keep foreign background wake turns in running state until completion (f9549a4) — @panudetjt
+
 ## v0.7.2 — 2026-12-14
 
 ### Bug Fixes
