@@ -3069,3 +3069,137 @@ describe("AcpServer liveness watchdog (lost-completion heal)", () => {
     expect(exit._tag).toBe("Failure")
   })
 })
+
+describe("AcpServer ACP v2 turn state lifecycle", () => {
+  const rawUpdates = (h: ReturnType<typeof makeSubagentHarness>) =>
+    h.notifications
+      .filter((n) => n.method === "session/update")
+      .map((n) => (n.params as { update: Record<string, unknown> }).update)
+
+  test("v2 emits user_message + state_update(running -> idle with stopReason & usage) and ignores foreign turns", async () => {
+    const h = makeSubagentHarness()
+    await h.run(h.testServer.handle("initialize", { protocolVersion: 2 }))
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+
+    const promptFiber = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await h.adjust(10)
+
+    const acceptedUpdates = rawUpdates(h)
+    expect(acceptedUpdates).toContainEqual({ sessionUpdate: "user_message", messageId: "inp-bg" })
+    expect(acceptedUpdates).toContainEqual({ sessionUpdate: "state_update", state: "running" })
+
+    await h.sendFrame([
+      { op: "row.appended", row: { rowId: 1, kind: "turnHeader", sourceCommandId: "inp-bg", state: "running" } },
+      {
+        op: "state.updated",
+        patch: { usage: { cumulative: { inputTokens: 120, outputTokens: 30, cacheReadTokens: 10 } } }
+      },
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+
+    const result = (await h.run(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+
+    const finalUpdates = rawUpdates(h)
+    expect(finalUpdates.at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "end_turn",
+      usage: {
+        totalTokens: 150,
+        inputTokens: 120,
+        outputTokens: 30,
+        cachedReadTokens: 10,
+        cachedWriteTokens: 0
+      }
+    })
+
+    // Foreign turn (no active session/prompt) must not emit user_message or state_update
+    const beforeForeign = rawUpdates(h).length
+    await h.sendFrame([
+      { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } },
+      { op: "row.appended", row: { rowId: 3, kind: "assistantText", text: "wake", completed: true } },
+      { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+    const foreignUpdates = rawUpdates(h).slice(beforeForeign)
+    expect(foreignUpdates.some((u) => u.sessionUpdate === "user_message" || u.sessionUpdate === "state_update")).toBe(
+      false
+    )
+  })
+
+  test("v2 emits idle state_update with cancelled / error stopReason on cancel, fault, and timeout", async () => {
+    // 1. session/cancel -> cancelled
+    const hCancel = makeSubagentHarness()
+    await hCancel.run(hCancel.testServer.handle("initialize", { protocolVersion: 2 }))
+    const s1 = (await hCancel.run(hCancel.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    const cancelFiber = await hCancel.runPrompt({ sessionId: s1.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await hCancel.run(hCancel.testServer.handle("session/cancel", { sessionId: s1.sessionId }))
+    const cancelRes = (await hCancel.run(Fiber.join(cancelFiber))) as { stopReason: string }
+    expect(cancelRes.stopReason).toBe("cancelled")
+    expect(rawUpdates(hCancel).at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "cancelled"
+    })
+
+    // 2. daemon fault -> error
+    const hFault = makeSubagentHarness()
+    await hFault.run(hFault.testServer.handle("initialize", { protocolVersion: 2 }))
+    const s2 = (await hFault.run(hFault.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    const faultFiber = await hFault.runPrompt({ sessionId: s2.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await hFault.run(hFault.requireHandlers().onLifecycle({ state: "faulted", error: "boom" }))
+    const faultExit = await hFault.run(Fiber.await(faultFiber))
+    expect(faultExit._tag).toBe("Failure")
+    expect(rawUpdates(hFault).at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "error"
+    })
+
+    // 3. initialGuard timeout -> error
+    const hTimeout = makeSubagentHarness({ turnTimeoutMs: 500 })
+    await hTimeout.run(hTimeout.testServer.handle("initialize", { protocolVersion: 2 }))
+    const s3 = (await hTimeout.run(hTimeout.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    const timeoutFiber = await hTimeout.runPrompt({ sessionId: s3.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await hTimeout.adjust(550)
+    const timeoutExit = await hTimeout.run(Fiber.await(timeoutFiber))
+    expect(timeoutExit._tag).toBe("Failure")
+    expect(rawUpdates(hTimeout).at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "error"
+    })
+  })
+
+  test("v1 client receives no user_message or state_update across prompt lifecycle", async () => {
+    const h = makeSubagentHarness({ turnTimeoutMs: 500 })
+    await h.run(h.testServer.handle("initialize", { protocolVersion: 1 }))
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+
+    const p1 = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await h.sendFrame([{ op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }])
+    await h.run(Fiber.join(p1))
+
+    const p2 = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "cancel" }] })
+    await h.run(h.testServer.handle("session/cancel", { sessionId: created.sessionId }))
+    await h.run(Fiber.join(p2))
+
+    const p3 = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "timeout" }] })
+    await h.adjust(550)
+    await h.run(Fiber.await(p3))
+
+    expect(rawUpdates(h).some((u) => u.sessionUpdate === "user_message" || u.sessionUpdate === "state_update")).toBe(
+      false
+    )
+  })
+})

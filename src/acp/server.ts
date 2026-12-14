@@ -309,6 +309,39 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       log.debug(`[acp] flush deferred updates on ${phase} failed: ${renderError(cause)}`)
     )
 
+  const emitUpdateSafe = (bridge: BridgeSession, update: Record<string, unknown>, label: string): Effect.Effect<void> =>
+    tolerate(emitNotification("session/update", { sessionId: bridge.id, update }), (cause) =>
+      log.debug(`[acp] ${label} emit failed: ${renderError(cause)}`)
+    )
+
+  const emitTurnAccepted = (bridge: BridgeSession, messageId: string): Effect.Effect<void> => {
+    if (clientCaps.protocolVersion !== 2) return Effect.void
+    const resolvedId = messageId || crypto.randomUUID()
+    return Effect.gen(function* () {
+      // ACP v2 (T3 Code `followAgentWorkState`): T3 treats `session/prompt`'s
+      // response only as prompt acceptance and waits on `user_message`
+      // (`workAccepted = true`) plus `state_update` (`running` -> `idle`) to
+      // finalize the turn.
+      yield* emitUpdateSafe(bridge, { sessionUpdate: "user_message", messageId: resolvedId }, "user_message")
+      if (Option.isNone(yield* Ref.get(bridge.turn))) return
+      yield* emitUpdateSafe(bridge, { sessionUpdate: "state_update", state: "running" }, "state_update(running)")
+    })
+  }
+
+  const emitIdleStateUpdate = (bridge: BridgeSession, stopReason: string): Effect.Effect<void> => {
+    if (clientCaps.protocolVersion !== 2) return Effect.void
+    return emitUpdateSafe(
+      bridge,
+      {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason,
+        ...(bridge.lastUsage !== undefined ? { usage: bridge.lastUsage } : {})
+      },
+      "state_update(idle)"
+    )
+  }
+
   const endTurn = (bridge: BridgeSession, stopReason: string): Effect.Effect<void> =>
     Effect.gen(function* () {
       const taken = yield* takeTurn(bridge)
@@ -316,6 +349,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       const state = taken.value
       yield* stopFibers(state, bridge)
       yield* flushDeferredSafe(bridge, "endTurn")
+      yield* emitIdleStateUpdate(bridge, stopReason)
       yield* log.debug(`[acp] turn end (${stopReason}) — translator unknowns: ${bridge.translator.debugSummary()}`)
       Deferred.doneUnsafe(state.deferred, Effect.succeed(stopReason))
     })
@@ -328,6 +362,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* stopFibers(state, bridge)
       bridge.pendingSummaryText = undefined
       yield* flushDeferredSafe(bridge, "failTurn")
+      yield* emitIdleStateUpdate(bridge, "error")
       yield* log.debug(`[acp] failTurn: ${message}`)
       Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method: "session/prompt", message })))
     })
@@ -1446,6 +1481,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             awaitingSubagents: false
           }
           yield* Ref.set(bridge.turn, Option.some(state))
+          yield* emitTurnAccepted(bridge, sendResult.inputId)
           state.initialGuard = yield* Effect.forkScoped(
             Effect.gen(function* () {
               yield* Effect.sleep(turnTimeoutMs)
@@ -1459,6 +1495,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
                 // quiet fiber was never armed, so there is nothing else to stop.
                 const taken = yield* takeTurn(bridge)
                 if (Option.isSome(taken)) {
+                  yield* emitIdleStateUpdate(bridge, "error")
                   yield* log.debug(`[acp] turn failed: no daemon response within ${turnTimeoutMs}ms`)
                   Deferred.doneUnsafe(
                     state.deferred,
