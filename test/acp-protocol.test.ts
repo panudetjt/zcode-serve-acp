@@ -26,6 +26,7 @@ describe("ACP protocol - MCP capabilities and schema", () => {
     expect(init.info.title).toBe("ZCode (serve daemon)")
     expect(init.capabilities.loadSession).toBe(true)
     expect(init.capabilities.sessionCapabilities.resume).toBeDefined()
+    expect(init.capabilities.sessionCapabilities.close).toBeDefined()
     expect(init.capabilities.promptCapabilities).toEqual({
       audio: false,
       embeddedContext: false,

@@ -189,14 +189,14 @@ describe("AcpServer Effect handler", () => {
       info: { name: string; title: string; version: string }
       capabilities: {
         loadSession: boolean
-        sessionCapabilities: { resume: Record<string, never> }
+        sessionCapabilities: { resume: Record<string, never>; close: Record<string, never> }
         promptCapabilities: { audio: boolean; embeddedContext: boolean; image: boolean }
         mcpCapabilities?: { http: boolean; sse: boolean }
       }
       agentInfo: { name: string; title: string; version: string }
       agentCapabilities: {
         loadSession: boolean
-        sessionCapabilities: { resume: Record<string, never> }
+        sessionCapabilities: { resume: Record<string, never>; close: Record<string, never> }
         promptCapabilities: { audio: boolean; embeddedContext: boolean; image: boolean }
         mcpCapabilities?: { http: boolean; sse: boolean }
       }
@@ -206,9 +206,11 @@ describe("AcpServer Effect handler", () => {
     expect("info" in res).toBe(true)
     expect(res.info.name).toBe("zcode-serve-acp")
     expect(res.capabilities.loadSession).toBe(true)
+    expect(res.capabilities.sessionCapabilities.close).toBeDefined()
     expect(res.capabilities.mcpCapabilities).toEqual({ http: true, sse: true })
     expect(res.agentInfo.name).toBe("zcode-serve-acp")
     expect(res.agentCapabilities.loadSession).toBe(true)
+    expect(res.agentCapabilities.sessionCapabilities.close).toBeDefined()
     expect(res.agentCapabilities.mcpCapabilities).toEqual({ http: true, sse: true })
   })
 
@@ -401,6 +403,37 @@ describe("AcpServer Effect handler", () => {
   test("session/unload succeeds on non-existent sessions", async () => {
     const res = await Effect.runPromise(server.handle("session/unload", { sessionId: "unknown-999" }))
     expect(res).toEqual({})
+  })
+
+  test("session/close disposes and drops an active session, and disposeAll tears down remaining sessions", async () => {
+    let disposeCount = 0
+    const closingServer = AcpServer.make({
+      sessions: {
+        create: () =>
+          Effect.succeed({
+            ...mockSessionInstance,
+            dispose: Effect.sync(() => {
+              disposeCount += 1
+            })
+          })
+      },
+      log: mockLog,
+      emitNotification: () => Effect.void,
+      clientRequest: () => Effect.die(new Error("not implemented")),
+      fallbackModels: Effect.succeed(sampleModels)
+    })
+
+    await Effect.runPromise(closingServer.handle("session/new", { cwd: "/tmp/w1", sessionId: "s-close-1" }))
+    await Effect.runPromise(closingServer.handle("session/new", { cwd: "/tmp/w2", sessionId: "s-close-2" }))
+    expect(await Effect.runPromise(closingServer.handle("session/close", { sessionId: "s-close-1" }))).toEqual({})
+    expect(disposeCount).toBe(1)
+    expect(await Effect.runPromise(closingServer.handle("session/close", { sessionId: "unknown-close" }))).toEqual({})
+    expect(disposeCount).toBe(1)
+
+    await Effect.runPromise(closingServer.disposeAll)
+    expect(disposeCount).toBe(2)
+    await Effect.runPromise(closingServer.disposeAll)
+    expect(disposeCount).toBe(2)
   })
 
   test("emits available_commands_update on session/new, session/resume, and session/load", async () => {

@@ -45,7 +45,7 @@ One Client prompt plus the Daemon's streamed response, ending in a **Stop reason
 _Avoid_: prompt, request
 
 **Session runtime** (short: runtime):
-The Daemon-side machinery a session's Turn runs on. The Daemon makes one when the session is created or resumed, and stops or remakes it on its own (idle eviction, plugin reload). Distinct from the Channel, which can stay up while the runtime comes and goes.
+The Daemon-side machinery a session's Turn runs on. The Daemon makes one when the session is created or resumed, and stops or remakes it on its own (idle eviction, plugin reload); the Bridge stops it when the Client unloads the session. Distinct from the Channel, which can stay up while the runtime comes and goes.
 _Avoid_: instance, worker
 
 **Orphan tool part**:

@@ -180,6 +180,8 @@ export class AcpServer extends Context.Service<
   AcpServer,
   {
     handle(method: string, params: Record<string, unknown>): Effect.Effect<unknown, AcpMethodError>
+    /** Best-effort teardown of every remaining session on process exit (EOF / signal). */
+    readonly disposeAll: Effect.Effect<void>
   }
 >()("zcode-serve-acp/AcpServer") {
   /** Direct construction for tests — same wiring bin.ts gets from the layer. */
@@ -1481,15 +1483,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           yield* endTurn(bridge, "cancelled")
           return {}
         }
+        case "session/close":
         case "session/unload": {
-          // New (registry-prune fix): release the session's channel and drop it.
+          // Release the session's Daemon runtime, channel, and registry entry.
+          // T3 sends `session/close` when `sessionCapabilities.close` is
+          // advertised; other clients send `session/unload`.
           const sessionId = String(params.sessionId ?? "")
-          const bridge = bridgeSessions.get(sessionId)
-          if (bridge === undefined) return {}
-          yield* endTurn(bridge, "cancelled")
-          bridgeSessions.delete(sessionId)
-          yield* bridge.serve.dispose
-          yield* log.debug(`[session] unloaded ${sessionId}`)
+          yield* unloadSession(sessionId, method)
           return {}
         }
         default:
@@ -1497,10 +1497,28 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       }
     }).pipe(Effect.scoped)
 
+  const unloadSession = (sessionId: string, reason: string): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const bridge = bridgeSessions.get(sessionId)
+      if (bridge === undefined) return
+      yield* endTurn(bridge, "cancelled")
+      bridgeSessions.delete(sessionId)
+      yield* bridge.serve.dispose
+      yield* log.debug(`[session] unloaded ${sessionId} (${reason})`)
+    })
+
+  const disposeAll: Effect.Effect<void> = Effect.suspend(() =>
+    Effect.forEach([...bridgeSessions.keys()], (sessionId) => unloadSession(sessionId, "shutdown"), {
+      concurrency: "unbounded",
+      discard: true
+    })
+  )
+
   return AcpServer.of({
     handle: (method, params) =>
       dispatch(method, params).pipe(
         Effect.mapError((cause) => new AcpMethodError({ method, message: renderError(cause) }))
-      )
+      ),
+    disposeAll
   })
 }

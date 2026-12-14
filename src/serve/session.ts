@@ -12,7 +12,8 @@
  * now a detached fiber whose failure is logged, and `saveProject` /
  * `createSession` results are decoded with tolerant Schemas instead of
  * four-shape `as` probing. Each session owns an internal Scope holding its
- * WS channel; `dispose` closes it (used by session/unload).
+ * WS channel; `dispose` stops the session's Daemon runtime and closes that
+ * channel (used by `session/close`, `session/unload`, and shutdown).
  *
  * Channel recovery (issue #5): the memoized Channel and Daemon connection are
  * no longer trusted forever. A channel close invalidates every cached
@@ -397,11 +398,12 @@ export interface ServeSession {
    */
   readonly restartRuntime: Effect.Effect<void, SessionError | RpcError | RpcTimeout | ChannelClosed>
   /**
-   * Best-effort teardown of the session's channel scope — used by
-   * session/unload. Effect-valued property (Effect is already lazy; a
-   * zero-arg method adds indirection): every step — listener disposal,
-   * channel close, scope close — swallows its own failure, so dispose never
-   * fails.
+   * Best-effort teardown of the session's runtime and channel scope — used by
+   * `session/close`, `session/unload`, and Bridge shutdown. Effect-valued
+   * property (Effect is already lazy; a zero-arg method adds indirection): every
+   * step — child unsubscribe, listener disposal, daemon runtime stop (when
+   * attached on an open channel), channel close, scope close — swallows its
+   * own failure, so dispose never fails.
    */
   readonly dispose: Effect.Effect<void>
 }
@@ -1213,12 +1215,13 @@ const makeSession = <E>(
         (cause) => log.debug(`[session] unsubscribe child ${childSessionId} skipped: ${renderError(cause)}`)
       )
 
-    // Best-effort teardown, run by the `dispose` property on session/unload.
-    // Every step swallows its own failure — listener disposers never fail (the
-    // channel's writes inside them are already tolerated), the channel close
-    // can fail only with the app-supplied `onClose` channel `E` (warned here,
-    // not propagated), and the scope close is total — so dispose's error
-    // channel is `never` for every instantiation of `E`.
+    // Best-effort teardown, run by `dispose` on `session/close`, `session/unload`,
+    // or Bridge shutdown. Every step swallows its own failure — listener disposers never fail (the
+    // channel's writes inside them are already tolerated), stopping the daemon
+    // runtime only runs on a still-open channel for an attached session, the
+    // channel close can fail only with the app-supplied `onClose` channel `E`
+    // (warned here, not propagated), and the scope close is total — so
+    // dispose's error channel is `never` for every instantiation of `E`.
     const dispose: Effect.Effect<void> = Effect.gen(function* () {
       for (const childId of [...childTopics]) {
         yield* unsubscribeChild(childId)
@@ -1226,12 +1229,44 @@ const makeSession = <E>(
       for (const disposer of listenerDisposers.splice(0)) {
         yield* disposer
       }
-      const channel = yield* Ref.get(channelRef)
-      if (Option.isSome(channel)) {
-        yield* tolerate(channel.value.close(), (cause) =>
-          log.warn(`[session] channel close failed during dispose: ${renderError(cause)}`)
-        )
-      }
+      const session = yield* Ref.get(sessionRef)
+      // Stop the runtime and close the channel under the runtime permit:
+      // `ensureMcpServers` and `restartRuntime` (which also runs detached, from
+      // an orphan heal an endTurn never stops) re-read the channel once they
+      // hold it, so closing it here makes a resume they queued fail instead of
+      // re-creating the runtime this stop released — and a stop racing their
+      // replacement is rejected by the daemon as a lifecycle conflict
+      // (SessionLifecycleController.run). The wait is bounded: a replacement in
+      // flight can hold the permit for minutes, and session/unload must still
+      // answer — closing the channel without it still makes that replacement's
+      // resume fail.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const acquired = yield* mcpPermit.takeScoped(1).pipe(Effect.timeoutOption(LIFECYCLE_TIMEOUT_MS))
+          if (Option.isNone(acquired)) {
+            yield* log.debug("[session] a runtime replacement held the permit through dispose — tearing down anyway")
+          }
+          const channel = yield* Ref.get(channelRef)
+          if (Option.isNone(channel) || channel.value.isSettled) return
+          if (Option.isSome(session)) {
+            yield* tolerate(
+              channel.value.call(
+                "zcode-agent",
+                "stopSessionRuntime",
+                lifecycleArgs(session.value),
+                LIFECYCLE_TIMEOUT_MS
+              ),
+              (cause) =>
+                log.warn(
+                  `[session] stopping the runtime of ${session.value.daemonSessionId} during dispose failed — the daemon keeps it (and its MCP processes) until its pool evicts it: ${renderError(cause)}`
+                )
+            )
+          }
+          yield* tolerate(channel.value.close(), (cause) =>
+            log.warn(`[session] channel close failed during dispose: ${renderError(cause)}`)
+          )
+        })
+      )
       // Scope.close never fails typed (Effect<void>) — no fallback needed.
       yield* ScopeType.close(scope, Exit.succeed(undefined))
     })

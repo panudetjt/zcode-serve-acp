@@ -140,6 +140,8 @@ describe("ServeSession lifecycle and operations", () => {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
             } else if (channel === "zcode-agent" && method === "sendConversationCommandV4") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { commandResult: "done" }))
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           } else if (type === MSG.EventListen) {
             const eventName = decoded.header[3] as string
@@ -301,13 +303,20 @@ describe("ServeSession lifecycle and operations", () => {
       const cmdRes = yield* session.sendCommand("customCommand", { foo: "bar" }, "exec-1")
       expect(cmdRes).toEqual({ commandResult: "done" })
 
-      // 7. dispose — best-effort unsubscribe of the subscribed child first
+      // 7. dispose — best-effort unsubscribe of the subscribed child and stop daemon runtime
       yield* session.dispose
       expect(
         serverCalls.some(
           (c) => c.method === "unsubscribeConversationV4" && (c.arg as any)?.sessionId === "child-sess-1"
         )
       ).toBe(true)
+      const stopCall = serverCalls.find((c) => c.method === "stopSessionRuntime")
+      expect(stopCall).toBeDefined()
+      expect(stopCall?.arg).toEqual({
+        sessionId: "daemon-sess-99",
+        workspacePath: "/test/workspace",
+        workspaceIdentity: "/test/workspace"
+      })
     }).pipe(
       Effect.provide(ServeSessionFactory.layerNoDeps),
       Effect.provide(Layer.succeed(Daemon, mockDaemon)),
@@ -953,6 +962,8 @@ describe("ServeSession teardown edge", () => {
               ws.send(encodeRpcMessage([MSG.PromiseError, id, "Unknown method sendConversationCommandV4"]))
             } else if (channel === "zcode-agent" && method === "sendPrompt") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           }
         }
@@ -1064,6 +1075,8 @@ describe("ServeSession teardown edge", () => {
               )
             } else if (channel === "zcode-agent" && method === "sendPrompt") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
+              ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           }
         }
@@ -1235,6 +1248,89 @@ describe("ServeSession teardown edge", () => {
       expect((legacyCall?.arg as any)?.instructions).toBe("keep types")
 
       yield* session.dispose
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("dispose tolerates stopSessionRuntime rejection and skips it before createSession", async () => {
+    const serverCalls: string[] = []
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          if (decoded.header[0] !== MSG.Promise) return
+          const id = decoded.header[1] as number
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          serverCalls.push(method)
+          if (channel === "project" && method === "saveProject") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "p-stop" } }))
+          } else if (channel === "zcode-session" && method === "createSession") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-stop-err" }))
+          } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
+            ws.send(encodeRpcMessage([MSG.PromiseError, id, "runtime already stopped"]))
+          } else {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const unattached = yield* factory.create("/test/unattached", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* unattached.dispose
+      expect(serverCalls).not.toContain("stopSessionRuntime")
+
+      const attached = yield* factory.create("/test/attached", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* attached.createSession()
+      yield* attached.dispose
+      // The channel is settled now: a second dispose must not stop again.
+      yield* attached.dispose
+      expect(serverCalls.filter((method) => method === "stopSessionRuntime").length).toBe(1)
     }).pipe(
       Effect.provide(ServeSessionFactory.layerNoDeps),
       Effect.provide(Layer.succeed(Daemon, mockDaemon)),

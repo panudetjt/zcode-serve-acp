@@ -17,14 +17,14 @@ export interface InitializeResult {
   agentInfo: { name: string; title: string; version: string }
   agentCapabilities: {
     loadSession: boolean
-    sessionCapabilities: { resume: Record<string, never> }
+    sessionCapabilities: { resume: Record<string, never>; close: Record<string, never> }
     promptCapabilities: { audio: boolean; embeddedContext: boolean; image: boolean }
     mcpCapabilities: { http: boolean; sse: boolean }
   }
   info: { name: string; title: string; version: string }
   capabilities: {
     loadSession: boolean
-    sessionCapabilities: { resume: Record<string, never> }
+    sessionCapabilities: { resume: Record<string, never>; close: Record<string, never> }
     promptCapabilities: { audio: boolean; embeddedContext: boolean; image: boolean }
     mcpCapabilities: { http: boolean; sse: boolean }
   }
@@ -69,7 +69,7 @@ export const buildInitializeResult = (requestedVersion?: number): InitializeResu
   const info = { name: "zcode-serve-acp", title: "ZCode (serve daemon)", version: BRIDGE_VERSION }
   const capabilities = {
     loadSession: true,
-    sessionCapabilities: { resume: {} },
+    sessionCapabilities: { resume: {}, close: {} },
     promptCapabilities: { audio: false, embeddedContext: false, image: true },
     mcpCapabilities: { http: true, sse: true }
   }
