@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.0 — 2026-12-14
+
+### Features
+- feat(acp): advertise session/close and dispose sessions on bridge exit (eb0fb32) — @panudetjt
+
+### Bug Fixes
+- fix(session): serialize dispose teardown with the runtime permit (3fd4141) — @panudetjt
+- fix(session): stop daemon session runtime on dispose (session/unload) (a2359d6) — @panudetjt
+
 ## v0.6.1 — 2026-12-11
 
 ### Bug Fixes
