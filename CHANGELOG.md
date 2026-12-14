@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.1 — 2026-12-14
+
+### Bug Fixes
+- fix(acp): resync conversation on frame silence to heal lost turn completion (94effa3) — @panudetjt
+
 ## v0.7.0 — 2026-12-14
 
 ### Features
