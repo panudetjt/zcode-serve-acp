@@ -69,7 +69,12 @@ const Main = Effect.gen(function* () {
 
   // Concurrent per-line dispatch: a Turn in flight must not block
   // `session/cancel` or the Client's answer to a permission ask (transport.ts).
-  yield* runInboundLoop({ stdin: stdio.stdin, transport, log, handle: acp.handle })
+  // Ensuring `disposeAll` tears down remaining sessions (and stops their
+  // Daemon runtimes) even when the Client closes stdin or signals exit without
+  // sending `session/close` or `session/unload`.
+  yield* runInboundLoop({ stdin: stdio.stdin, transport, log, handle: acp.handle }).pipe(
+    Effect.ensuring(acp.disposeAll)
+  )
 })
 
 const AppLayer = Layer.mergeAll(

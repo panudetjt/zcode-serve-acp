@@ -13,7 +13,7 @@
  * `createSession` results are decoded with tolerant Schemas instead of
  * four-shape `as` probing. Each session owns an internal Scope holding its
  * WS channel; `dispose` stops the session's Daemon runtime and closes that
- * channel (used by session/unload).
+ * channel (used by `session/close`, `session/unload`, and shutdown).
  *
  * Channel recovery (issue #5): the memoized Channel and Daemon connection are
  * no longer trusted forever. A channel close invalidates every cached
@@ -399,10 +399,11 @@ export interface ServeSession {
   readonly restartRuntime: Effect.Effect<void, SessionError | RpcError | RpcTimeout | ChannelClosed>
   /**
    * Best-effort teardown of the session's runtime and channel scope — used by
-   * session/unload. Effect-valued property (Effect is already lazy; a
-   * zero-arg method adds indirection): every step — child unsubscribe, listener
-   * disposal, daemon runtime stop (when attached on an open channel), channel
-   * close, scope close — swallows its own failure, so dispose never fails.
+   * `session/close`, `session/unload`, and Bridge shutdown. Effect-valued
+   * property (Effect is already lazy; a zero-arg method adds indirection): every
+   * step — child unsubscribe, listener disposal, daemon runtime stop (when
+   * attached on an open channel), channel close, scope close — swallows its
+   * own failure, so dispose never fails.
    */
   readonly dispose: Effect.Effect<void>
 }
@@ -1214,8 +1215,8 @@ const makeSession = <E>(
         (cause) => log.debug(`[session] unsubscribe child ${childSessionId} skipped: ${renderError(cause)}`)
       )
 
-    // Best-effort teardown, run by the `dispose` property on session/unload.
-    // Every step swallows its own failure — listener disposers never fail (the
+    // Best-effort teardown, run by `dispose` on `session/close`, `session/unload`,
+    // or Bridge shutdown. Every step swallows its own failure — listener disposers never fail (the
     // channel's writes inside them are already tolerated), stopping the daemon
     // runtime only runs on a still-open channel for an attached session, the
     // channel close can fail only with the app-supplied `onClose` channel `E`

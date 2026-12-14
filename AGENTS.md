@@ -167,10 +167,10 @@ Bun version is pinned via `mise.toml` (1.4.4).
   Client's MCP servers; a live runtime is stopped first with
   `session/lifecycle/stop` because a resume leaves it as it is, and
   `ensureMcpServers` skips the stop when the runtime is already gone. It also
-  stops that runtime when the Client unloads the session (`dispose` on
-  `session/unload`), under the `mcpPermit` the two paths above hold, so a
-  resume they queued cannot put the runtime back. And it closes open tool
-  parts in the Daemon's conversation store (`SessionRecovery`, the only writer
+  stops that runtime when the Client closes/unloads the session (`dispose` on
+  `session/close`, `session/unload`, or Bridge exit), under the `mcpPermit` the
+  two paths above hold, so a resume they queued cannot put the runtime back. And
+  it closes open tool parts in the Daemon's conversation store (`SessionRecovery`, the only writer
   of that store outside the Daemon).
 - Protocol knowledge is reverse-engineered from `server-core.js` (runtime
   3.18.2, re-verified unchanged against 3.19.0 via the endpoint/constant diff
