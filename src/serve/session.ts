@@ -397,11 +397,11 @@ export interface ServeSession {
    */
   readonly restartRuntime: Effect.Effect<void, SessionError | RpcError | RpcTimeout | ChannelClosed>
   /**
-   * Best-effort teardown of the session's channel scope — used by
+   * Best-effort teardown of the session's runtime and channel scope — used by
    * session/unload. Effect-valued property (Effect is already lazy; a
-   * zero-arg method adds indirection): every step — listener disposal,
-   * channel close, scope close — swallows its own failure, so dispose never
-   * fails.
+   * zero-arg method adds indirection): every step — child unsubscribe, listener
+   * disposal, daemon runtime stop (when attached on an open channel), channel
+   * close, scope close — swallows its own failure, so dispose never fails.
    */
   readonly dispose: Effect.Effect<void>
 }
@@ -1215,10 +1215,11 @@ const makeSession = <E>(
 
     // Best-effort teardown, run by the `dispose` property on session/unload.
     // Every step swallows its own failure — listener disposers never fail (the
-    // channel's writes inside them are already tolerated), the channel close
-    // can fail only with the app-supplied `onClose` channel `E` (warned here,
-    // not propagated), and the scope close is total — so dispose's error
-    // channel is `never` for every instantiation of `E`.
+    // channel's writes inside them are already tolerated), stopping the daemon
+    // runtime only runs on a still-open channel for an attached session, the
+    // channel close can fail only with the app-supplied `onClose` channel `E`
+    // (warned here, not propagated), and the scope close is total — so
+    // dispose's error channel is `never` for every instantiation of `E`.
     const dispose: Effect.Effect<void> = Effect.gen(function* () {
       for (const childId of [...childTopics]) {
         yield* unsubscribeChild(childId)
@@ -1226,12 +1227,20 @@ const makeSession = <E>(
       for (const disposer of listenerDisposers.splice(0)) {
         yield* disposer
       }
+      const session = yield* Ref.get(sessionRef)
       const channel = yield* Ref.get(channelRef)
       if (Option.isSome(channel)) {
+        if (Option.isSome(session) && !channel.value.isSettled) {
+          yield* tolerate(
+            channel.value.call("zcode-agent", "stopSessionRuntime", lifecycleArgs(session.value), LIFECYCLE_TIMEOUT_MS),
+            (cause) => log.debug(`[session] stopSessionRuntime skipped during dispose: ${renderError(cause)}`)
+          )
+        }
         yield* tolerate(channel.value.close(), (cause) =>
           log.warn(`[session] channel close failed during dispose: ${renderError(cause)}`)
         )
       }
+      yield* Ref.set(mcpAssertedRef, Option.none())
       // Scope.close never fails typed (Effect<void>) — no fallback needed.
       yield* ScopeType.close(scope, Exit.succeed(undefined))
     })
