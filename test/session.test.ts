@@ -140,7 +140,7 @@ describe("ServeSession lifecycle and operations", () => {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
             } else if (channel === "zcode-agent" && method === "sendConversationCommandV4") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { commandResult: "done" }))
-            } else {
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           } else if (type === MSG.EventListen) {
@@ -962,7 +962,7 @@ describe("ServeSession teardown edge", () => {
               ws.send(encodeRpcMessage([MSG.PromiseError, id, "Unknown method sendConversationCommandV4"]))
             } else if (channel === "zcode-agent" && method === "sendPrompt") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
-            } else {
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           }
@@ -1075,7 +1075,7 @@ describe("ServeSession teardown edge", () => {
               )
             } else if (channel === "zcode-agent" && method === "sendPrompt") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
-            } else {
+            } else if (channel === "zcode-agent" && method === "stopSessionRuntime") {
               ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
             }
           }
@@ -1328,7 +1328,9 @@ describe("ServeSession teardown edge", () => {
       })
       yield* attached.createSession()
       yield* attached.dispose
-      expect(serverCalls).toContain("stopSessionRuntime")
+      // The channel is settled now: a second dispose must not stop again.
+      yield* attached.dispose
+      expect(serverCalls.filter((method) => method === "stopSessionRuntime").length).toBe(1)
     }).pipe(
       Effect.provide(ServeSessionFactory.layerNoDeps),
       Effect.provide(Layer.succeed(Daemon, mockDaemon)),

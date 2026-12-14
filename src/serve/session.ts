@@ -12,7 +12,8 @@
  * now a detached fiber whose failure is logged, and `saveProject` /
  * `createSession` results are decoded with tolerant Schemas instead of
  * four-shape `as` probing. Each session owns an internal Scope holding its
- * WS channel; `dispose` closes it (used by session/unload).
+ * WS channel; `dispose` stops the session's Daemon runtime and closes that
+ * channel (used by session/unload).
  *
  * Channel recovery (issue #5): the memoized Channel and Daemon connection are
  * no longer trusted forever. A channel close invalidates every cached
@@ -1228,19 +1229,43 @@ const makeSession = <E>(
         yield* disposer
       }
       const session = yield* Ref.get(sessionRef)
-      const channel = yield* Ref.get(channelRef)
-      if (Option.isSome(channel)) {
-        if (Option.isSome(session) && !channel.value.isSettled) {
-          yield* tolerate(
-            channel.value.call("zcode-agent", "stopSessionRuntime", lifecycleArgs(session.value), LIFECYCLE_TIMEOUT_MS),
-            (cause) => log.debug(`[session] stopSessionRuntime skipped during dispose: ${renderError(cause)}`)
+      // Stop the runtime and close the channel under the runtime permit:
+      // `ensureMcpServers` and `restartRuntime` (which also runs detached, from
+      // an orphan heal an endTurn never stops) re-read the channel once they
+      // hold it, so closing it here makes a resume they queued fail instead of
+      // re-creating the runtime this stop released — and a stop racing their
+      // replacement is rejected by the daemon as a lifecycle conflict
+      // (SessionLifecycleController.run). The wait is bounded: a replacement in
+      // flight can hold the permit for minutes, and session/unload must still
+      // answer — closing the channel without it still makes that replacement's
+      // resume fail.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const acquired = yield* mcpPermit.takeScoped(1).pipe(Effect.timeoutOption(LIFECYCLE_TIMEOUT_MS))
+          if (Option.isNone(acquired)) {
+            yield* log.debug("[session] a runtime replacement held the permit through dispose — tearing down anyway")
+          }
+          const channel = yield* Ref.get(channelRef)
+          if (Option.isNone(channel) || channel.value.isSettled) return
+          if (Option.isSome(session)) {
+            yield* tolerate(
+              channel.value.call(
+                "zcode-agent",
+                "stopSessionRuntime",
+                lifecycleArgs(session.value),
+                LIFECYCLE_TIMEOUT_MS
+              ),
+              (cause) =>
+                log.warn(
+                  `[session] stopping the runtime of ${session.value.daemonSessionId} during dispose failed — the daemon keeps it (and its MCP processes) until its pool evicts it: ${renderError(cause)}`
+                )
+            )
+          }
+          yield* tolerate(channel.value.close(), (cause) =>
+            log.warn(`[session] channel close failed during dispose: ${renderError(cause)}`)
           )
-        }
-        yield* tolerate(channel.value.close(), (cause) =>
-          log.warn(`[session] channel close failed during dispose: ${renderError(cause)}`)
-        )
-      }
-      yield* Ref.set(mcpAssertedRef, Option.none())
+        })
+      )
       // Scope.close never fails typed (Effect<void>) — no fallback needed.
       yield* ScopeType.close(scope, Exit.succeed(undefined))
     })

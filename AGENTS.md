@@ -157,8 +157,8 @@ Bun version is pinned via `mise.toml` (1.4.4).
 - **The daemon is never killed** by the bridge; the bridge never reads or
   decrypts credentials (token *presence* checks are allowed, decryption is
   not).
-- Two things the bridge does beyond driving Turns, recorded here because they
-  reach past the ACP surface: it may ask the Daemon to restart **one
+- Three things the bridge does beyond driving Turns, recorded here because
+  they reach past the ACP surface: it may ask the Daemon to restart **one
   session's runtime** — never the Daemon itself — either to unwedge that
   session (`ServeSession.restartRuntime`) or, before a Turn, because the
   runtime the session has was made without the Client's MCP servers
@@ -166,9 +166,12 @@ Bun version is pinned via `mise.toml` (1.4.4).
   runtime). Both resume the runtime with `session/resume` carrying the
   Client's MCP servers; a live runtime is stopped first with
   `session/lifecycle/stop` because a resume leaves it as it is, and
-  `ensureMcpServers` skips the stop when the runtime is already gone. And it
-  closes open tool parts in the Daemon's conversation store
-  (`SessionRecovery`, the only writer of that store outside the Daemon).
+  `ensureMcpServers` skips the stop when the runtime is already gone. It also
+  stops that runtime when the Client unloads the session (`dispose` on
+  `session/unload`), under the `mcpPermit` the two paths above hold, so a
+  resume they queued cannot put the runtime back. And it closes open tool
+  parts in the Daemon's conversation store (`SessionRecovery`, the only writer
+  of that store outside the Daemon).
 - Protocol knowledge is reverse-engineered from `server-core.js` (runtime
   3.18.2, re-verified unchanged against 3.19.0 via the endpoint/constant diff
   and `scripts/probe-tools-load.mjs`) and recorded in provenance comments.
