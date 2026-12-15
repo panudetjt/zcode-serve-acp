@@ -94,6 +94,14 @@ const makeFixture = (script: SessionScript = {}, depsOverride: Partial<AcpServer
         skills: script.skills,
         raw: script.raw
       }) as never,
+    resumeSession: (daemonSessionId) =>
+      Effect.succeed({
+        daemonSessionId,
+        models: (script.models ?? []) as never,
+        currentModel: script.currentModel,
+        skills: script.skills,
+        raw: script.raw
+      }) as never,
     sendPrompt: (text, modelSelection, attachments) =>
       Effect.gen(function* () {
         sentPrompts.push({ text, modelSelection, attachments })

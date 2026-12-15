@@ -328,6 +328,10 @@ export interface ServeSession {
     modelSelection?: unknown,
     mcpServers?: readonly McpServer[]
   ) => Effect.Effect<CreateSessionResult, SessionError | RpcError | RpcTimeout | ChannelClosed>
+  readonly resumeSession: (
+    daemonSessionId: string,
+    mcpServers?: readonly McpServer[]
+  ) => Effect.Effect<CreateSessionResult, SessionError | RpcError | RpcTimeout | ChannelClosed>
   /**
    * Remembers a non-empty list as the Client's MCP servers; an empty list
    * changes nothing. Sends nothing — the servers reach the runtime with the
@@ -882,43 +886,78 @@ const makeSession = <E>(
       return session.value
     })
 
-    const createSession: ServeSession["createSession"] = (modelSelection, mcpServers) =>
+    const openSession = (
+      method: "createSession" | "resumeSession",
+      buildArg: (workspace: WorkspaceInfo) => Record<string, unknown>,
+      mcpServers?: readonly McpServer[],
+      fallbackSessionId?: string
+    ): Effect.Effect<CreateSessionResult, SessionError | RpcError | RpcTimeout | ChannelClosed> =>
       Effect.gen(function* () {
         const workspace = yield* ensureWorkspace
-        const arg: Record<string, unknown> = {
-          projectId: workspace.projectId,
-          workspacePath: workspace.workspacePath,
-          workspaceIdentity: workspace.workspaceIdentity
-        }
-        if (modelSelection !== undefined && modelSelection !== null) arg.model = modelSelection
+        const arg = buildArg(workspace)
+        let hasNewServers = false
         if (mcpServers !== undefined && mcpServers.length > 0) {
           const daemonMcpServers = mcpServers.map((server) => toDaemonMcpServer(server, log.warnSync))
           arg.mcpServers = daemonMcpServers
           yield* Ref.set(mcpServersRef, Option.some(daemonMcpServers))
           yield* Ref.set(mcpAssertedRef, Option.none())
+          hasNewServers = true
         }
-        const result = yield* callSession("createSession", arg, 150_000)
-        const decoded = decodeCreateSession(result)
+        const channel = yield* getChannel
+        // For resumeSession, check whether a runtime already exists before the call:
+        // a live runtime ignores mcpServers on session/resume (server-core.js 4.0.0),
+        // so we only mark the servers asserted when resume actually minted a new one.
+        const beforeResume =
+          method === "resumeSession" && hasNewServers && fallbackSessionId !== undefined
+            ? yield* tolerate(
+                channel.call(
+                  "zcode-agent",
+                  "getSessionLifecycle",
+                  {
+                    sessionId: fallbackSessionId,
+                    workspacePath: workspace.workspacePath,
+                    workspaceIdentity: workspace.workspaceIdentity
+                  },
+                  LIFECYCLE_TIMEOUT_MS
+                ),
+                (cause) => log.debug(`[session] pre-resume getSessionLifecycle failed: ${renderError(cause)}`)
+              ).pipe(Effect.map((raw) => (raw === undefined ? Option.none() : decodeLifecycleSnapshot(raw))))
+            : Option.none()
+        const result = yield* callSession(method, arg, 150_000)
+        const decoded = decodeCreateSession(result, fallbackSessionId)
         if (decoded === undefined) {
           return yield* new SessionError({
-            message: `createSession returned no sessionId: ${JSON.stringify(result).slice(0, 400)}`
+            message: `${method} returned no sessionId: ${JSON.stringify(result).slice(0, 400)}`
           })
         }
         yield* Ref.set(sessionRef, Option.some({ daemonSessionId: decoded.daemonSessionId, workspace }))
-        const channel = yield* getChannel
-        // The runtime just created is the one holding the servers.
+        const postChannel = yield* getChannel
+        // The runtime just created is the one holding the servers (for resumeSession,
+        // only when it created a fresh generation rather than landing on a live one).
         const knownServers = yield* Ref.get(mcpServersRef)
         if (Option.isSome(knownServers) && knownServers.value.length > 0) {
-          yield* rememberRuntime(channel, knownServers.value)
+          if (method === "createSession") {
+            yield* rememberRuntime(postChannel, knownServers.value)
+          } else {
+            const after = yield* readLifecycle(postChannel)
+            const mintedNewRuntime =
+              Option.isSome(after) &&
+              (Option.isNone(beforeResume) ||
+                beforeResume.value.state !== "ready" ||
+                after.value.generation > beforeResume.value.generation)
+            if (mintedNewRuntime) {
+              yield* rememberAssertion(knownServers.value, Option.some(after.value.generation))
+            }
+          }
         }
         yield* Effect.forkDetach(
-          tolerate(subscribeConversation(decoded.daemonSessionId, workspace, channel), (cause) =>
+          tolerate(subscribeConversation(decoded.daemonSessionId, workspace, postChannel), (cause) =>
             log.debug(`[session] subscribeConversationV4 failed: ${renderError(cause)}`)
           )
         )
-        const skills = yield* Effect.flatMap(getChannel, (channel) =>
+        const skills = yield* Effect.flatMap(getChannel, (ch) =>
           tolerate(
-            channel.call(
+            ch.call(
               "skills",
               "list",
               {
@@ -944,6 +983,30 @@ const makeSession = <E>(
           raw: result
         } satisfies CreateSessionResult
       })
+
+    const createSession: ServeSession["createSession"] = (modelSelection, mcpServers) =>
+      openSession(
+        "createSession",
+        (workspace) => ({
+          projectId: workspace.projectId,
+          workspacePath: workspace.workspacePath,
+          workspaceIdentity: workspace.workspaceIdentity,
+          ...(modelSelection !== undefined && modelSelection !== null ? { model: modelSelection } : {})
+        }),
+        mcpServers
+      )
+
+    const resumeSession: ServeSession["resumeSession"] = (daemonSessionId, mcpServers) =>
+      openSession(
+        "resumeSession",
+        (workspace) => ({
+          sessionId: daemonSessionId,
+          workspacePath: workspace.workspacePath,
+          workspaceIdentity: workspace.workspaceIdentity
+        }),
+        mcpServers,
+        daemonSessionId
+      )
 
     /**
      * Remembers a non-empty list as the Client's MCP servers; an empty list
@@ -1686,6 +1749,7 @@ const makeSession = <E>(
 
     return {
       createSession,
+      resumeSession,
       setMcpServers,
       sendPrompt,
       sendCompact,
@@ -1786,14 +1850,14 @@ interface DecodedCreate {
   slashCommands?: Array<{ name: string; description?: string }>
 }
 
-const decodeCreateSession = (result: unknown): DecodedCreate | undefined => {
+const decodeCreateSession = (result: unknown, fallbackSessionId?: string): DecodedCreate | undefined => {
   let shape: CreateSessionShape
   try {
     shape = decodeCreateSessionShape(result)
   } catch {
     return undefined
   }
-  const daemonSessionId = shape.sessionId ?? shape.session?.sessionId ?? shape.id
+  const daemonSessionId = shape.sessionId ?? shape.session?.sessionId ?? shape.id ?? fallbackSessionId
   if (daemonSessionId === undefined || daemonSessionId === "") return undefined
 
   const settings = shape.settings ?? {}

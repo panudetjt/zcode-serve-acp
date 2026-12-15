@@ -54,7 +54,7 @@ import { FrameTranslator, type AcpUpdate, type PendingInteraction, type TurnUsag
 import { SubagentCardThrottle } from "./card-throttle.ts"
 
 interface BridgeSession {
-  readonly id: string
+  id: string
   serve: ServeSession
   readonly translator: FrameTranslator
   /** Coalesces live subagent-card in-progress updates (full-state — dropping intermediates is safe). */
@@ -1245,9 +1245,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
 
   const createBridgeSession = (cwd: string, explicitSessionId?: string): Effect.Effect<BridgeSession> =>
     Effect.gen(function* () {
-      const sessionId = explicitSessionId ?? crypto.randomUUID()
       const bridge: BridgeSession = {
-        id: sessionId,
+        id: explicitSessionId ?? "",
         serve: undefined as never,
         // debugSync, not debug: the translator folds synchronously, so it needs
         // a sink that writes now — `void log.debug(...)` would only build the
@@ -1277,7 +1276,6 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         onClosed: onClosed(bridge)
       })
       bridge.serve = serve
-      bridgeSessions.set(sessionId, bridge)
       return bridge
     })
 
@@ -1315,17 +1313,30 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       )
     })
 
-  const initializeNewSession = (
+  const initializeSession = (
     method: string,
     bridge: BridgeSession,
-    mcpServers?: McpServer[]
+    mcpServers?: McpServer[],
+    resumeSessionId?: string
   ): Effect.Effect<unknown, AcpMethodError | PlatformError> =>
     Effect.gen(function* () {
-      const created = yield* bridge.serve
-        .createSession(undefined, mcpServers)
-        .pipe(Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message })))
-      let models = created.models
-      let current = created.currentModel
+      const opened = yield* (
+        resumeSessionId !== undefined
+          ? bridge.serve.resumeSession(resumeSessionId, mcpServers)
+          : bridge.serve.createSession(undefined, mcpServers)
+      ).pipe(
+        Effect.tapError(() => bridge.serve.dispose),
+        Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message }))
+      )
+      if (bridge.id === "") {
+        bridge.id =
+          typeof opened.daemonSessionId === "string" && opened.daemonSessionId !== ""
+            ? opened.daemonSessionId
+            : crypto.randomUUID()
+      }
+      bridgeSessions.set(bridge.id, bridge)
+      let models = opened.models
+      let current = opened.currentModel
       if (models.length === 0) {
         yield* log.debug(
           `[${method}] daemon advertised no models — falling back to catalog+presence (#33684 extraction)`
@@ -1333,9 +1344,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         models = yield* deps.fallbackModels
       }
       bridge.models = models
-      bridge.skills = created.skills ?? []
-      bridge.slashCommands = ensureCompactCommand(created.slashCommands ?? [])
-      bridge.currentMode = created.currentMode ?? bridge.currentMode
+      bridge.skills = opened.skills ?? []
+      bridge.slashCommands = ensureCompactCommand(opened.slashCommands ?? [])
+      bridge.currentMode = opened.currentMode ?? bridge.currentMode
       const currentModel = current
         ? (models.find((m) => `${m.providerId}/${m.modelId}` === current || m.modelId === current) ?? models[0])
         : models[0]
@@ -1346,10 +1357,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       }
       const modelsAcp = modelsToAcp(models, current)
       yield* log.debug(
-        `[${method}] daemon=${created.daemonSessionId} models=${modelsAcp.availableModels.map((m) => m.modelId).join(", ")} skills=${bridge.skills.length}`
+        `[${method}] session=${bridge.id} daemon=${opened.daemonSessionId} models=${modelsAcp.availableModels.map((m) => m.modelId).join(", ")} skills=${bridge.skills.length}`
       )
       yield* advertiseCommands(bridge)
-      const rawProj = (created.raw as { projection?: { contextUsed?: number; contextWindow?: number } } | undefined)
+      const rawProj = (opened.raw as { projection?: { contextUsed?: number; contextWindow?: number } } | undefined)
         ?.projection
       const initialUsed = rawProj?.contextUsed ?? 0
       const initialSize = currentModel?.contextWindow ?? rawProj?.contextWindow ?? 200_000
@@ -1443,8 +1454,16 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
               _meta: { t3SessionLoadReady: "replay_idle" }
             }
           }
+          if (method !== "session/new" && existingId === undefined) {
+            return yield* new AcpMethodError({ method, message: `${method} requires sessionId` })
+          }
           const created = yield* createBridgeSession(cwd, existingId)
-          return yield* initializeNewSession(method, created, mcpServers)
+          return yield* initializeSession(
+            method,
+            created,
+            mcpServers,
+            method !== "session/new" ? existingId : undefined
+          )
         }
         case "session/prompt": {
           const sessionId = String(params.sessionId ?? "")

@@ -1570,4 +1570,125 @@ describe("ServeSession teardown edge", () => {
       server.stop(true)
     }
   })
+
+  test("resumeSession calls zcode-session.resumeSession, subscribes conversation, and avoids re-asserting MCP when already minted", async () => {
+    const rpcCalls: Array<{ channel: string; method: string; arg: unknown }> = []
+    let lifecycleState: { state: string; generation: number } = { state: "unloaded", generation: 1 }
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          if (decoded.header[0] !== MSG.Promise) return
+          const id = decoded.header[1] as number
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          const arg = Array.isArray(decoded.body) ? decoded.body[0] : undefined
+          rpcCalls.push({ channel, method, arg })
+
+          if (channel === "project" && method === "saveProject") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "proj-resume" } }))
+          } else if (channel === "zcode-agent" && method === "getSessionLifecycle") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], lifecycleState))
+          } else if (channel === "zcode-session" && method === "resumeSession") {
+            // Simulates resuming an unloaded runtime: mints generation 2
+            lifecycleState = { state: "ready", generation: 2 }
+            ws.send(
+              encodeRpcMessage([MSG.PromiseSuccess, id], {
+                sessionId: "sess_resumed_1",
+                session: { sessionId: "sess_resumed_1", mode: "build" },
+                settings: {
+                  model: {
+                    current: { ref: { providerId: "zai", modelId: "GLM-5.3" } },
+                    available: [{ ref: { providerId: "zai", modelId: "GLM-5.3" }, label: "GLM 5.3" }]
+                  }
+                }
+              })
+            )
+          } else if (channel === "zcode-agent" && method === "subscribeConversationV4") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { subscribed: true }))
+          } else if (channel === "zcode-agent" && method === "sendPrompt") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { inputId: "inp-resumed" }))
+          } else {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/resume", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      const resumed = yield* session.resumeSession("sess_resumed_1", [
+        { type: "http", name: "t3-code", url: "http://127.0.0.1:51234" }
+      ])
+      expect(resumed.daemonSessionId).toBe("sess_resumed_1")
+      expect(resumed.currentMode).toBe("build")
+      expect(resumed.models).toHaveLength(1)
+      expect(yield* session.getDaemonSessionId).toBe("sess_resumed_1")
+
+      // Next sendPrompt should not stop/re-resume because resumeSession already minted generation 2
+      const promptRes = yield* session.sendPrompt("follow-up")
+      expect(promptRes.inputId.length).toBeGreaterThan(0)
+      expect(rpcCalls.some((c) => c.channel === "zcode-agent" && c.method === "sendConversationCommandV4")).toBe(true)
+
+      const resumeCalls = rpcCalls.filter((c) => c.channel === "zcode-session" && c.method === "resumeSession")
+      expect(resumeCalls).toHaveLength(1)
+      expect(resumeCalls[0]?.arg).toMatchObject({
+        sessionId: "sess_resumed_1",
+        workspacePath: "/test/resume",
+        workspaceIdentity: "/test/resume"
+      })
+      expect(rpcCalls.some((c) => c.method === "createSession")).toBe(false)
+      expect(rpcCalls.some((c) => c.method === "stopSessionRuntime")).toBe(false)
+      expect(
+        rpcCalls.some(
+          (c) =>
+            c.channel === "zcode-agent" &&
+            c.method === "subscribeConversationV4" &&
+            (c.arg as { sessionId?: string }).sessionId === "sess_resumed_1"
+        )
+      ).toBe(true)
+
+      yield* session.dispose
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
 })

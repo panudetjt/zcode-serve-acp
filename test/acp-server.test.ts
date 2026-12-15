@@ -70,6 +70,8 @@ function makeSubagentHarness(opts?: {
   const mockSession: ServeSession = {
     createSession: () =>
       Effect.succeed({ daemonSessionId: "daemon-bg", models: sampleModels, skills: [], raw: undefined }),
+    resumeSession: (daemonSessionId) =>
+      Effect.succeed({ daemonSessionId, models: sampleModels, skills: [], raw: undefined }),
     setMcpServers: () => Effect.void,
     sendPrompt: () =>
       Effect.sync(() => {
@@ -2726,6 +2728,14 @@ describe("AcpServer Effect handler", () => {
           slashCommands: [{ name: "goal", description: "Set goal" }],
           raw: undefined
         }),
+      resumeSession: (daemonSessionId) =>
+        Effect.succeed({
+          daemonSessionId,
+          models: sampleModels,
+          skills: [{ name: "my-skill", description: "Skill" }],
+          slashCommands: [{ name: "goal", description: "Set goal" }],
+          raw: undefined
+        }),
       setMcpServers: () => Effect.void,
       sendPrompt: (text) =>
         Effect.sync(() => {
@@ -3286,5 +3296,133 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     expect(rawUpdates(h).some((u) => u.sessionUpdate === "user_message" || u.sessionUpdate === "state_update")).toBe(
       false
     )
+  })
+
+  test("session/new returns daemonSessionId and session/load after session/close calls resumeSession", async () => {
+    const createCalls: unknown[] = []
+    const resumeCalls: Array<{ daemonSessionId: string; mcpServers: unknown }> = []
+    const sentPrompts: Array<{ sessionId: string; text: string }> = []
+    let disposeCount = 0
+    let sessionSeq = 0
+
+    const makeMockServer = () =>
+      AcpServer.make({
+        sessions: {
+          create: () => {
+            let boundId = ""
+            return Effect.succeed({
+              ...mockSessionInstance,
+              createSession: (_modelSel: unknown, mcpServers?: readonly McpServer[]) => {
+                sessionSeq += 1
+                boundId = `sess_daemon_${sessionSeq}`
+                createCalls.push({ boundId, mcpServers })
+                return Effect.succeed({
+                  daemonSessionId: boundId,
+                  models: sampleModels,
+                  currentModel: "zai-provider/GLM-5.3",
+                  skills: [],
+                  currentMode: "build",
+                  raw: undefined
+                })
+              },
+              resumeSession: (daemonSessionId: string, mcpServers?: readonly McpServer[]) => {
+                boundId = daemonSessionId
+                resumeCalls.push({ daemonSessionId, mcpServers })
+                return Effect.succeed({
+                  daemonSessionId,
+                  models: sampleModels,
+                  currentModel: "zai-provider/GLM-5.3",
+                  skills: [],
+                  currentMode: "build",
+                  raw: undefined
+                })
+              },
+              sendPrompt: (text: string) =>
+                Effect.sync(() => {
+                  sentPrompts.push({ sessionId: boundId, text })
+                  return { inputId: `inp-${sentPrompts.length}` }
+                }),
+              dispose: Effect.sync(() => {
+                disposeCount += 1
+              })
+            } as unknown as ServeSession)
+          }
+        },
+        log: mockLog,
+        emitNotification: () => Effect.void,
+        clientRequest: () => Effect.die(new Error("not implemented")),
+        fallbackModels: Effect.succeed(sampleModels)
+      })
+
+    const server1 = makeMockServer()
+    const mcpServers = [
+      {
+        type: "http" as const,
+        name: "t3-code",
+        url: "http://127.0.0.1:51234"
+      }
+    ]
+
+    // 1. session/new without explicit sessionId adopts daemonSessionId
+    const newRes = (await Effect.runPromise(server1.handle("session/new", { cwd: "/tmp/workspace", mcpServers }))) as {
+      sessionId: string
+    }
+    expect(newRes.sessionId).toBe("sess_daemon_1")
+    expect(createCalls).toHaveLength(1)
+    expect(resumeCalls).toHaveLength(0)
+
+    // 2. session/close unloads the session from bridgeSessions
+    await Effect.runPromise(server1.handle("session/close", { sessionId: "sess_daemon_1" }))
+    expect(disposeCount).toBe(1)
+
+    // 3. session/load after session/close resumes the same daemon session instead of creating a new one
+    const reloadedRes = (await Effect.runPromise(
+      server1.handle("session/load", { cwd: "/tmp/workspace", sessionId: "sess_daemon_1", mcpServers })
+    )) as { sessionId: string }
+    expect(reloadedRes.sessionId).toBe("sess_daemon_1")
+    expect(createCalls).toHaveLength(1)
+    expect(resumeCalls).toEqual([{ daemonSessionId: "sess_daemon_1", mcpServers }])
+
+    // 4. session/resume on a brand-new bridge process also resumes the daemon session
+    const server2 = makeMockServer()
+    const resumedRes = (await Effect.runPromise(
+      server2.handle("session/resume", { cwd: "/tmp/workspace", sessionId: "sess_daemon_1", mcpServers })
+    )) as { sessionId: string }
+    expect(resumedRes.sessionId).toBe("sess_daemon_1")
+    expect(createCalls).toHaveLength(1)
+    expect(resumeCalls).toHaveLength(2)
+    expect(resumeCalls[1]).toEqual({ daemonSessionId: "sess_daemon_1", mcpServers })
+
+    // 5. Missing sessionId on session/load or session/resume fails with AcpMethodError
+    const missingErr = await Effect.runPromise(Effect.flip(server2.handle("session/load", { cwd: "/tmp/workspace" })))
+    expect(missingErr.message).toContain("session/load requires sessionId")
+
+    // 6. Failed resume disposes the ServeSession and does not register it
+    const failingServer = AcpServer.make({
+      sessions: {
+        create: () =>
+          Effect.succeed({
+            ...mockSessionInstance,
+            resumeSession: () => Effect.fail(new SessionError({ message: "Session not found: sess_missing" })),
+            dispose: Effect.sync(() => {
+              disposeCount += 1
+            })
+          } as unknown as ServeSession)
+      },
+      log: mockLog,
+      emitNotification: () => Effect.void,
+      clientRequest: () => Effect.die(new Error("not implemented")),
+      fallbackModels: Effect.succeed(sampleModels)
+    })
+    const disposeBeforeFail = disposeCount
+    const resumeErr = await Effect.runPromise(
+      Effect.flip(failingServer.handle("session/load", { cwd: "/tmp/workspace", sessionId: "sess_missing" }))
+    )
+    expect(resumeErr.message).toContain("Session not found: sess_missing")
+    expect(disposeCount).toBe(disposeBeforeFail + 1)
+    const promptAfterFail = await Effect.runPromise(
+      Effect.flip(failingServer.handle("session/prompt", { sessionId: "sess_missing", prompt: ["hi"] }))
+    )
+    expect(promptAfterFail.message).toContain("unknown session sess_missing")
   })
 })
