@@ -12,9 +12,11 @@
  * flag feeding the 180s initial-response guard, and a quiet-window fiber —
  * interrupt on take, exactly the old clear-timers-then-resolve order.
  */
-import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref } from "effect"
+import path from "node:path"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Ref, Result, Schema } from "effect"
 import { FileSystem } from "effect/FileSystem"
 import type { PlatformError } from "effect/PlatformError"
+import { serverRoot } from "../serve/daemon.ts"
 import type { DiscoveredSkill } from "../serve/session.ts"
 import type { SessionRecovery } from "../serve/recovery.ts"
 import type { DeadStreamCut, DeadStreamProbe } from "../serve/deadstream.ts"
@@ -196,6 +198,10 @@ export interface AcpServerDeps {
   readonly wsl?: () => boolean
   /** The running WSL distro, when known — UNC paths for another distro are left alone. */
   readonly wslDistro?: () => string | undefined
+  /** Optional platform FileSystem for persisting legacy/recovered session aliases across Bridge restarts. */
+  readonly fs?: FileSystem
+  /** Override path for the session alias file (defaults to `<serverRoot>/acp-session-aliases.json`). */
+  readonly sessionAliasesPath?: string
 }
 
 export class AcpServer extends Context.Service<
@@ -220,7 +226,8 @@ export class AcpServer extends Context.Service<
         log,
         emitNotification: () => Effect.void, // replaced by the host at runtime
         clientRequest: () => Effect.fail(new ClientRequestError({ message: "client request channel not wired" })),
-        fallbackModels: fallbackModels.pipe(Effect.provideService(FileSystem, fs))
+        fallbackModels: fallbackModels.pipe(Effect.provideService(FileSystem, fs)),
+        fs
       })
     })
   )
@@ -235,6 +242,65 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   const dumpFrames = envDump()
   const wsl = deps.wsl ?? envWsl
   const wslDistro = deps.wslDistro ?? envWslDistro
+  const memoryAliases = new Map<string, string>()
+  const aliasFilePath = deps.sessionAliasesPath ?? path.join(serverRoot(), "acp-session-aliases.json")
+  const decodeAliasMap = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.String))
+
+  const isDaemonSessionId = (id: string): boolean => id.startsWith("sess_") || id.startsWith("session_")
+
+  const isUnresumableSessionMessage = (message: string, method: string): boolean =>
+    /project\.(?:remote-project-required|session-lineage-invalid)/i.test(message) ||
+    (method === "session/resume" && /not found|unavailable/i.test(message))
+
+  const readPersistedAliases = (fs: FileSystem): Effect.Effect<Record<string, string>> =>
+    Effect.gen(function* () {
+      const text = yield* tolerate(fs.readFileString(aliasFilePath), (cause) =>
+        log.debug(`[session] read aliases skipped: ${renderError(cause)}`)
+      )
+      if (text === undefined) return {}
+      const parsed = yield* Effect.sync(() => {
+        try {
+          return JSON.parse(text) as unknown
+        } catch {
+          return undefined
+        }
+      })
+      const decoded = decodeAliasMap(parsed)
+      return Option.isSome(decoded) ? decoded.value : {}
+    })
+
+  const readSessionAlias = (clientSessionId: string): Effect.Effect<string | undefined> =>
+    Effect.gen(function* () {
+      const mem = memoryAliases.get(clientSessionId)
+      if (mem !== undefined) return mem
+      if (deps.fs === undefined) return undefined
+      const map = yield* readPersistedAliases(deps.fs)
+      const hit = map[clientSessionId]
+      if (hit !== undefined) memoryAliases.set(clientSessionId, hit)
+      return hit
+    })
+
+  const writeSessionAlias = (clientSessionId: string, daemonSessionId: string): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      memoryAliases.set(clientSessionId, daemonSessionId)
+      const fs = deps.fs
+      if (fs === undefined) return
+      const current = yield* readPersistedAliases(fs)
+      const nextEntries = Object.entries({ ...current, [clientSessionId]: daemonSessionId }).slice(-500)
+      const body = JSON.stringify(Object.fromEntries(nextEntries), null, 2)
+      const tmpPath = `${aliasFilePath}.tmp.${crypto.randomUUID()}`
+      yield* tolerate(
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(path.dirname(aliasFilePath), { recursive: true })
+          yield* fs.writeFileString(tmpPath, body)
+          yield* fs.rename(tmpPath, aliasFilePath)
+        }),
+        (cause) =>
+          fs
+            .remove(tmpPath)
+            .pipe(Effect.ignore, Effect.andThen(log.debug(`[session] write aliases failed: ${renderError(cause)}`)))
+      )
+    })
   const turnTimeoutMs = deps.turnTimeoutMs ?? 180_000
   const subagentWakeGraceMs = deps.subagentWakeGraceMs ?? 5_000
   const staleFrameMs = deps.staleFrameMs ?? 90_000
@@ -1317,6 +1383,44 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       )
     })
 
+  const openBridgeSession = (
+    method: string,
+    bridge: BridgeSession,
+    mcpServers?: McpServer[],
+    resumeSessionId?: string
+  ) =>
+    Effect.gen(function* () {
+      if (resumeSessionId === undefined) {
+        return yield* bridge.serve.createSession(undefined, mcpServers)
+      }
+      const aliasedDaemonId = yield* readSessionAlias(resumeSessionId)
+      const resumeTarget = aliasedDaemonId ?? (isDaemonSessionId(resumeSessionId) ? resumeSessionId : undefined)
+      if (resumeTarget === undefined) {
+        yield* log.debug(
+          `[${method}] legacy non-daemon sessionId ${resumeSessionId} has no alias — opening fresh daemon session`
+        )
+        const created = yield* bridge.serve.createSession(undefined, mcpServers)
+        if (created.daemonSessionId !== "" && created.daemonSessionId !== resumeSessionId) {
+          yield* writeSessionAlias(resumeSessionId, created.daemonSessionId)
+        }
+        return created
+      }
+      const resumed = yield* Effect.result(bridge.serve.resumeSession(resumeTarget, mcpServers))
+      if (Result.isSuccess(resumed)) return resumed.success
+      const err = resumed.failure
+      if (aliasedDaemonId !== undefined || isUnresumableSessionMessage(err.message, method)) {
+        yield* log.debug(
+          `[${method}] resumeSession(${resumeTarget}) could not restore (${err.message}) — creating fresh daemon session for ${resumeSessionId}`
+        )
+        const created = yield* bridge.serve.createSession(undefined, mcpServers)
+        if (created.daemonSessionId !== "" && created.daemonSessionId !== resumeSessionId) {
+          yield* writeSessionAlias(resumeSessionId, created.daemonSessionId)
+        }
+        return created
+      }
+      return yield* err
+    })
+
   const initializeSession = (
     method: string,
     bridge: BridgeSession,
@@ -1324,11 +1428,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     resumeSessionId?: string
   ): Effect.Effect<unknown, AcpMethodError | PlatformError> =>
     Effect.gen(function* () {
-      const opened = yield* (
-        resumeSessionId !== undefined
-          ? bridge.serve.resumeSession(resumeSessionId, mcpServers)
-          : bridge.serve.createSession(undefined, mcpServers)
-      ).pipe(
+      const opened = yield* openBridgeSession(method, bridge, mcpServers, resumeSessionId).pipe(
         Effect.tapError(() => bridge.serve.dispose),
         Effect.mapError((cause) => {
           const message = cause.message

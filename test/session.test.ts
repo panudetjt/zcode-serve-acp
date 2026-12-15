@@ -1665,6 +1665,7 @@ describe("ServeSession teardown edge", () => {
         workspaceIdentity: "/test/resume"
       })
       expect(rpcCalls.some((c) => c.method === "createSession")).toBe(false)
+      expect(rpcCalls.some((c) => c.channel === "project" && c.method === "saveProject")).toBe(false)
       expect(rpcCalls.some((c) => c.method === "stopSessionRuntime")).toBe(false)
       expect(
         rpcCalls.some(

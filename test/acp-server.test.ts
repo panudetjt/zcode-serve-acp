@@ -1,4 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
+import fsSync from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { Effect, Fiber, Latch, ManagedRuntime } from "effect"
 import { FileSystem } from "effect/FileSystem"
 import { TestClock } from "effect/testing"
@@ -3427,5 +3431,137 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     )
     expect(promptAfterFail.message).toContain("unknown session sess_missing")
     expect(promptAfterFail.code).toBe(-32002)
+  })
+
+  test("session/resume and session/load handle legacy non-daemon UUIDs and unresumable sessions with persisted aliases", async () => {
+    const tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), "zcode-acp-alias-"))
+    const aliasesPath = path.join(tmpDir, "aliases.json")
+    try {
+      const bunFs = await Effect.runPromise(FileSystem.pipe(Effect.provide(BunFileSystem.layer)))
+      const events: Array<{ op: "create" | "resume"; id?: string; promptFor?: string }> = []
+      let seq = 0
+
+      const makeAliasedServer = (opts?: { failResumeIds?: Record<string, string> }) => {
+        let activeDaemonId = ""
+        const serve = {
+          ...mockSessionInstance,
+          getDaemonSessionId: Effect.sync(() => (activeDaemonId === "" ? undefined : activeDaemonId)),
+          createSession: () =>
+            Effect.sync(() => {
+              seq += 1
+              const id = `sess_fresh_${seq}`
+              activeDaemonId = id
+              events.push({ op: "create", id })
+              return {
+                daemonSessionId: id,
+                models: sampleModels,
+                currentModel: "zai/GLM-4.7",
+                currentMode: "build",
+                raw: {}
+              }
+            }),
+          resumeSession: (daemonSessionId: string) => {
+            const failMsg = opts?.failResumeIds?.[daemonSessionId]
+            if (failMsg !== undefined) {
+              events.push({ op: "resume", id: daemonSessionId })
+              return Effect.fail(new SessionError({ message: failMsg }))
+            }
+            activeDaemonId = daemonSessionId
+            events.push({ op: "resume", id: daemonSessionId })
+            return Effect.succeed({
+              daemonSessionId,
+              models: sampleModels,
+              currentModel: "zai/GLM-4.7",
+              currentMode: "build",
+              raw: {}
+            })
+          },
+          sendPrompt: (text: string) =>
+            Effect.sync(() => {
+              events.push({ op: "resume", id: activeDaemonId, promptFor: text })
+              return { inputId: `in-${seq}` }
+            }),
+          dispose: Effect.void
+        } as unknown as ServeSession
+        return AcpServer.make({
+          sessions: { create: () => Effect.succeed(serve) },
+          log: mockLog,
+          emitNotification: () => Effect.void,
+          clientRequest: () => Effect.die(new Error("not implemented")),
+          fallbackModels: Effect.succeed(sampleModels),
+          fs: bunFs,
+          sessionAliasesPath: aliasesPath
+        })
+      }
+
+      // 1. Pre-v0.7.4 legacy bare UUID (no sess_ prefix) skips resumeSession, creates sess_fresh_1,
+      //    returns legacyUuid as sessionId, and persists alias legacyUuid -> sess_fresh_1
+      const legacyUuid = "9dd6e707-cdf1-40d5-977c-675bbad5147d"
+      const server1 = makeAliasedServer()
+      const firstOpen = (await Effect.runPromise(
+        server1.handle("session/resume", { cwd: "/tmp/openbot", sessionId: legacyUuid })
+      )) as { sessionId: string }
+      expect(firstOpen.sessionId).toBe(legacyUuid)
+      expect(events).toEqual([{ op: "create", id: "sess_fresh_1" }])
+
+      // 2. Next bridge process (new AcpServer reading persisted aliases.json) resumes sess_fresh_1!
+      events.length = 0
+      const server2 = makeAliasedServer()
+      const secondOpen = (await Effect.runPromise(
+        server2.handle("session/resume", { cwd: "/tmp/openbot", sessionId: legacyUuid })
+      )) as { sessionId: string }
+      expect(secondOpen.sessionId).toBe(legacyUuid)
+      expect(events).toEqual([{ op: "resume", id: "sess_fresh_1" }])
+
+      // 3. If the aliased session later loses lineage, it falls back cleanly and refreshes alias -> sess_fresh_2
+      events.length = 0
+      const server3 = makeAliasedServer({ failResumeIds: { sess_fresh_1: "project.session-lineage-invalid" } })
+      const thirdOpen = (await Effect.runPromise(
+        server3.handle("session/load", { cwd: "/tmp/openbot", sessionId: legacyUuid })
+      )) as { sessionId: string }
+      expect(thirdOpen.sessionId).toBe(legacyUuid)
+      expect(events).toEqual([
+        { op: "resume", id: "sess_fresh_1" },
+        { op: "create", id: "sess_fresh_2" }
+      ])
+      expect(JSON.parse(fsSync.readFileSync(aliasesPath, "utf8"))[legacyUuid]).toBe("sess_fresh_2")
+
+      // 4. Unpersisted sess_... session on session/resume (project.session-lineage-invalid or not found)
+      //    recovers via createSession instead of failing OpenBot delivery
+      events.length = 0
+      const server4 = makeAliasedServer({
+        failResumeIds: {
+          sess_empty_openbot: "project.session-lineage-invalid",
+          sess_missing_openbot: "Session not found: sess_missing_openbot"
+        }
+      })
+      const recoveredEmpty = (await Effect.runPromise(
+        server4.handle("session/resume", { cwd: "/tmp/openbot", sessionId: "sess_empty_openbot" })
+      )) as { sessionId: string }
+      expect(recoveredEmpty.sessionId).toBe("sess_empty_openbot")
+      const recoveredMissing = (await Effect.runPromise(
+        server4.handle("session/resume", { cwd: "/tmp/openbot", sessionId: "sess_missing_openbot" })
+      )) as { sessionId: string }
+      expect(recoveredMissing.sessionId).toBe("sess_missing_openbot")
+      expect(events).toEqual([
+        { op: "resume", id: "sess_empty_openbot" },
+        { op: "create", id: "sess_fresh_3" },
+        { op: "resume", id: "sess_missing_openbot" },
+        { op: "create", id: "sess_fresh_4" }
+      ])
+
+      // 5. Malformed aliases file on disk is tolerated without failing session open
+      fsSync.writeFileSync(aliasesPath, "{not-valid-json")
+      events.length = 0
+      const server5 = makeAliasedServer()
+      const tolerated = (await Effect.runPromise(
+        server5.handle("session/load", { cwd: "/tmp/openbot", sessionId: "legacy-after-corrupt" })
+      )) as { sessionId: string }
+      expect(tolerated.sessionId).toBe("legacy-after-corrupt")
+      expect(events).toEqual([{ op: "create", id: "sess_fresh_5" }])
+      expect(JSON.parse(fsSync.readFileSync(aliasesPath, "utf8"))["legacy-after-corrupt"]).toBe("sess_fresh_5")
+    } finally {
+      fsSync.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

@@ -459,7 +459,7 @@ type ServeError = SessionError | RpcError | RpcTimeout | ChannelClosed
 interface WorkspaceInfo {
   workspacePath: string
   workspaceIdentity: string
-  projectId: string
+  projectId?: string
 }
 
 /** A daemon session together with the workspace it was created against — what `sessionRef` holds. */
@@ -737,29 +737,38 @@ const makeSession = <E>(
     const callSession = (method: string, arg?: unknown, timeoutMs = 30_000) =>
       Effect.flatMap(getChannel, (channel) => channel.call("zcode-session", method, arg, timeoutMs))
 
-    const ensureWorkspace: Effect.Effect<WorkspaceInfo, ServeError> = Effect.gen(function* () {
-      const existing = yield* Ref.get(workspaceRef)
-      if (Option.isSome(existing)) return existing.value
-      const channel = yield* getChannel
-      // Repeated attaches do not mint duplicate projects — the daemon dedupes by rootPath.
-      const saved = yield* tolerate(channel.call("project", "saveProject", { roots: [cwd] }, 30_000), (cause) =>
-        log.debug(`[session] saveProject failed (${renderError(cause)})`)
-      )
-      const projectId = saved === undefined ? undefined : decodeSaveProjectId(saved)
-      if (saved !== undefined) {
-        yield* log.debug(`[session] saveProject → ${projectId}`)
-      }
-      if (projectId === undefined) {
-        return yield* new SessionError({ message: `cannot resolve a zcode server project for ${cwd}` })
-      }
-      const workspace: WorkspaceInfo = { workspacePath: cwd, workspaceIdentity: cwd, projectId }
-      yield* Ref.set(workspaceRef, Option.some(workspace))
-      // Workspace initialize — the adapter ignores failures with a warning.
-      yield* tolerate(channel.call("zcode-agent", "initialize", workspace, 30_000), (cause) =>
-        log.debug(`[session] zcode-agent.initialize failed (continuing): ${renderError(cause)}`)
-      )
-      return workspace
-    })
+    const ensureWorkspace = (requireProject: boolean): Effect.Effect<WorkspaceInfo, ServeError> =>
+      Effect.gen(function* () {
+        const existing = yield* Ref.get(workspaceRef)
+        if (Option.isSome(existing) && (!requireProject || existing.value.projectId !== undefined)) {
+          return existing.value
+        }
+        const channel = yield* getChannel
+        let projectId = Option.isSome(existing) ? existing.value.projectId : undefined
+        if (requireProject && projectId === undefined) {
+          // Repeated attaches do not mint duplicate projects on local hosts, whereas
+          // remote hosts create a fresh project per saveProject — only register when creating.
+          const saved = yield* tolerate(channel.call("project", "saveProject", { roots: [cwd] }, 30_000), (cause) =>
+            log.debug(`[session] saveProject failed (${renderError(cause)})`)
+          )
+          projectId = saved === undefined ? undefined : decodeSaveProjectId(saved)
+          if (saved !== undefined) {
+            yield* log.debug(`[session] saveProject → ${projectId}`)
+          }
+          if (projectId === undefined) {
+            return yield* new SessionError({ message: `cannot resolve a zcode server project for ${cwd}` })
+          }
+        }
+        const workspace: WorkspaceInfo = { workspacePath: cwd, workspaceIdentity: cwd, projectId }
+        yield* Ref.set(workspaceRef, Option.some(workspace))
+        if (Option.isNone(existing)) {
+          // Workspace initialize — the adapter ignores failures with a warning.
+          yield* tolerate(channel.call("zcode-agent", "initialize", workspace, 30_000), (cause) =>
+            log.debug(`[session] zcode-agent.initialize failed (continuing): ${renderError(cause)}`)
+          )
+        }
+        return workspace
+      })
 
     // Listener disposers (from channel.listen). The disposer never fails — the
     // channel swallows its own write failures inside it — so dispose drains
@@ -893,7 +902,7 @@ const makeSession = <E>(
       fallbackSessionId?: string
     ): Effect.Effect<CreateSessionResult, SessionError | RpcError | RpcTimeout | ChannelClosed> =>
       Effect.gen(function* () {
-        const workspace = yield* ensureWorkspace
+        const workspace = yield* ensureWorkspace(method === "createSession")
         const arg = buildArg(workspace)
         let hasNewServers = false
         if (mcpServers !== undefined && mcpServers.length > 0) {

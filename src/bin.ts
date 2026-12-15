@@ -64,7 +64,8 @@ const Main = Effect.gen(function* () {
     deadStreamProbe,
     emitNotification: (method, params) => transport.writeLine(notification(method, params)),
     clientRequest: transport.clientRequest,
-    fallbackModels: fallbackModels.pipe(Effect.provideService(FileSystem, fs))
+    fallbackModels: fallbackModels.pipe(Effect.provideService(FileSystem, fs)),
+    fs
   })
 
   // Concurrent per-line dispatch: a Turn in flight must not block
