@@ -226,7 +226,8 @@ describe("inbound transport concurrency", () => {
         const harness = yield* makeHarness()
         yield* harness.send({ jsonrpc: "2.0", id: 9, method: "no/such/method", params: {} })
         yield* waitFor(() => harness.frames.some((frame) => frame.id === 9), "the error response")
-        const failed = harness.frames.find((frame) => frame.id === 9) as { error: { message: string } }
+        const failed = harness.frames.find((frame) => frame.id === 9) as { error: { code: number; message: string } }
+        expect(failed.error.code).toBe(-32601)
         expect(failed.error.message).toContain("unsupported ACP method")
 
         yield* harness.send({ jsonrpc: "2.0", method: "no/such/method", params: {} })

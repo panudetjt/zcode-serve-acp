@@ -100,8 +100,8 @@ export const parseLine = (line: string): Effect.Effect<ParseOutcome, DecodeError
     return { _tag: "Ignored" }
   })
 
-export const errorPayload = (message: string): JsonRpcErrorObject => ({
-  code: -32000,
+export const errorPayload = (message: string, code = -32603): JsonRpcErrorObject => ({
+  code,
   message
 })
 

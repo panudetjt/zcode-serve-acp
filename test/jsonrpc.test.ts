@@ -83,7 +83,10 @@ describe("JSON-RPC stdio parsing & framing", () => {
     expect(resp).toEqual({ jsonrpc: "2.0", id: 5, result: { ok: true } })
 
     const err = errorResponse(5, errorPayload("something broke"))
-    expect(err).toEqual({ jsonrpc: "2.0", id: 5, error: { code: -32000, message: "something broke" } })
+    expect(err).toEqual({ jsonrpc: "2.0", id: 5, error: { code: -32603, message: "something broke" } })
+
+    const notFoundErr = errorResponse(6, errorPayload("missing", -32002))
+    expect(notFoundErr).toEqual({ jsonrpc: "2.0", id: 6, error: { code: -32002, message: "missing" } })
 
     expect(encodeLine({ a: 1 })).toBe('{"a":1}\n')
   })

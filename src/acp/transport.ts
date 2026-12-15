@@ -150,7 +150,7 @@ const handleLine = (deps: InboundLoopDeps, line: string): Effect.Effect<void, Pl
     if (!Result.isSuccess(outcomeResult)) {
       const error = outcomeResult.failure
       if (isRequest && id !== undefined) {
-        yield* transport.writeLine(errorResponse(id, errorPayload(error.message)))
+        yield* transport.writeLine(errorResponse(id, errorPayload(error.message, error.code)))
       } else {
         yield* log.warn(`[transport] notification ${method} failed: ${error.message}`)
       }

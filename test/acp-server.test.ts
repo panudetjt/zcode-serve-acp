@@ -395,9 +395,9 @@ describe("AcpServer Effect handler", () => {
     expect(capturedSetMcpServers).toBe(capturedBefore)
   })
 
-  test("auth/authenticate returns empty result (daemon owns credentials)", async () => {
-    const res = await Effect.runPromise(server.handle("auth/authenticate", {}))
-    expect(res).toEqual({})
+  test("authenticate and auth/authenticate return empty result (daemon owns credentials)", async () => {
+    expect(await Effect.runPromise(server.handle("authenticate", {}))).toEqual({})
+    expect(await Effect.runPromise(server.handle("auth/authenticate", {}))).toEqual({})
   })
 
   test("session/new, session/set_mode, session/cancel, and session/unload lifecycle", async () => {
@@ -3393,11 +3393,12 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     expect(resumeCalls).toHaveLength(2)
     expect(resumeCalls[1]).toEqual({ daemonSessionId: "sess_daemon_1", mcpServers })
 
-    // 5. Missing sessionId on session/load or session/resume fails with AcpMethodError
+    // 5. Missing sessionId on session/load or session/resume fails with AcpMethodError (-32602, not -32000 authRequired)
     const missingErr = await Effect.runPromise(Effect.flip(server2.handle("session/load", { cwd: "/tmp/workspace" })))
     expect(missingErr.message).toContain("session/load requires sessionId")
+    expect(missingErr.code).toBe(-32602)
 
-    // 6. Failed resume disposes the ServeSession and does not register it
+    // 6. Failed resume disposes the ServeSession, reports -32002 (resource not found, never -32000), and does not register it
     const failingServer = AcpServer.make({
       sessions: {
         create: () =>
@@ -3419,10 +3420,12 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
       Effect.flip(failingServer.handle("session/load", { cwd: "/tmp/workspace", sessionId: "sess_missing" }))
     )
     expect(resumeErr.message).toContain("Session not found: sess_missing")
+    expect(resumeErr.code).toBe(-32002)
     expect(disposeCount).toBe(disposeBeforeFail + 1)
     const promptAfterFail = await Effect.runPromise(
       Effect.flip(failingServer.handle("session/prompt", { sessionId: "sess_missing", prompt: ["hi"] }))
     )
     expect(promptAfterFail.message).toContain("unknown session sess_missing")
+    expect(promptAfterFail.code).toBe(-32002)
   })
 })

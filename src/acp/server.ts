@@ -243,7 +243,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     Effect.gen(function* () {
       const bridge = bridgeSessions.get(sessionId)
       if (bridge === undefined) {
-        return yield* new AcpMethodError({ method: "session", message: `unknown session ${sessionId}` })
+        return yield* new AcpMethodError({
+          method: "session",
+          message: `unknown session ${sessionId}`,
+          code: -32002
+        })
       }
       return bridge
     })
@@ -1326,7 +1330,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           : bridge.serve.createSession(undefined, mcpServers)
       ).pipe(
         Effect.tapError(() => bridge.serve.dispose),
-        Effect.mapError((cause) => new AcpMethodError({ method, message: cause.message }))
+        Effect.mapError((cause) => {
+          const message = cause.message
+          const notFound = resumeSessionId !== undefined && /not found|unavailable/i.test(message)
+          return new AcpMethodError({ method, message, ...(notFound ? { code: -32002 } : {}) })
+        })
       )
       if (bridge.id === "") {
         bridge.id =
@@ -1418,6 +1426,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           clientCaps = parseClientCapabilities(params)
           return buildInitializeResult(clientCaps.protocolVersion)
         }
+        case "authenticate":
         case "auth/authenticate": {
           // The daemon owns credentials — nothing to do.
           return {}
@@ -1455,7 +1464,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             }
           }
           if (method !== "session/new" && existingId === undefined) {
-            return yield* new AcpMethodError({ method, message: `${method} requires sessionId` })
+            return yield* new AcpMethodError({ method, message: `${method} requires sessionId`, code: -32602 })
           }
           const created = yield* createBridgeSession(cwd, existingId)
           return yield* initializeSession(
@@ -1648,7 +1657,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             })
             return { configOptions: options }
           }
-          return yield* new AcpMethodError({ method, message: `unknown config option ${optionId}` })
+          return yield* new AcpMethodError({ method, message: `unknown config option ${optionId}`, code: -32602 })
         }
         case "session/set_mode": {
           const sessionId = String(params.sessionId ?? "")
@@ -1684,7 +1693,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return {}
         }
         default:
-          return yield* new AcpMethodError({ method, message: `unsupported ACP method ${method}` })
+          return yield* new AcpMethodError({ method, message: `unsupported ACP method ${method}`, code: -32601 })
       }
     }).pipe(Effect.scoped)
 
@@ -1708,7 +1717,9 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
   return AcpServer.of({
     handle: (method, params) =>
       dispatch(method, params).pipe(
-        Effect.mapError((cause) => new AcpMethodError({ method, message: renderError(cause) }))
+        Effect.mapError((cause) =>
+          cause instanceof AcpMethodError ? cause : new AcpMethodError({ method, message: renderError(cause) })
+        )
       ),
     disposeAll
   })

@@ -133,7 +133,8 @@ export class AcpMethodError extends Schema.TaggedError<AcpMethodError, { readonl
   "AcpMethodError",
   {
     method: Schema.String,
-    message: Schema.String
+    message: Schema.String,
+    code: Schema.optional(Schema.Finite)
   }
 ) {}
 
