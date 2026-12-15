@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.5 — 2026-12-15
+
+### Bug Fixes
+- fix(acp): use standard JSON-RPC error codes instead of -32000 and handle authenticate (a6f2b3d) — @panudetjt
+
 ## v0.7.4 — 2026-12-15
 
 ### Bug Fixes
