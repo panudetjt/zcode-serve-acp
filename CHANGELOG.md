@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.4 — 2026-12-15
+
+### Bug Fixes
+- fix(acp): resume existing daemon session on session/load and session/resume (d0fb304) — @panudetjt
+
 ## v0.7.3 — 2026-12-14
 
 ### Bug Fixes
