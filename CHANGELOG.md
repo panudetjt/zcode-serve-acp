@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.6 — 2026-12-15
+
+### Bug Fixes
+- fix: recover legacy and unresumable session IDs on session/resume and session/load (f1abc71) — @panudetjt
+
 ## v0.7.5 — 2026-12-15
 
 ### Bug Fixes
