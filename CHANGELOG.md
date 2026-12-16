@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.8 — 2026-12-16
+
+### Bug Fixes
+- fix(acp): surface background command cards and forward v4 subscriptionId on unsubscribe (337a8d7) — @panudetjt
+
 ## v0.7.7 — 2026-12-16
 
 ### Bug Fixes
