@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.7 — 2026-12-16
+
+### Bug Fixes
+- fix(acp): deduplicate snapshot rows on load and hold prompt open for background work (3774511) — @panudetjt
+
 ## v0.7.6 — 2026-12-15
 
 ### Bug Fixes
