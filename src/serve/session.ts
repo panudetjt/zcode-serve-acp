@@ -494,11 +494,18 @@ const makeSession = <E>(
      */
     const mcpAssertedRef = Ref.makeUnsafe<Option.Option<McpAssertion>>(Option.none())
     const subscribedRef = Ref.makeUnsafe(false)
+    // Remembered v4 subscriptionId from `subscribeConversationV4` (`ack.subscriptionId`):
+    // server-core 4.2.0 `zcodeAgentConnectionScope` requires `subscriptionId` on
+    // `unsubscribeConversationV4` (`findBySubscription` returns null without it and treats
+    // the call as a no-op, leaving the old CLI stream firing alongside the new one on resync).
+    const mainSubscriptionIdRef = Ref.makeUnsafe<Option.Option<string>>(Option.none())
     // Child conversation topics subscribed for live subagent drill-down — also
     // the routing table for the frame listener below.
     const childTopics = new Set<string>()
+    const childSubscriptionIds = new Map<string, string>()
     const inFlightSubscribes = new Set<string>()
     const cancelledSubscribes = new Set<string>()
+    const resubscribePermit = Semaphore.makeUnsafe(1)
     // Bumped on every invalidation so a reconnection that waited on the
     // permit can tell "another fiber reconnected while I waited" (adopt its
     // channel) apart from "the channel I deemed stale is still cached".
@@ -545,9 +552,11 @@ const makeSession = <E>(
      */
     const invalidateConnection: Effect.Effect<void> = Effect.gen(function* () {
       listenerDisposers.splice(0)
+      childSubscriptionIds.clear()
       yield* Ref.set(channelRef, Option.none())
       yield* Ref.set(connectionRef, Option.none())
       yield* Ref.set(subscribedRef, false)
+      yield* Ref.set(mainSubscriptionIdRef, Option.none())
       yield* Ref.update(connectionEpoch, (epoch) => epoch + 1)
     })
 
@@ -860,7 +869,7 @@ const makeSession = <E>(
           handlers.onLifecycle
         )
 
-        yield* channel
+        const subscribeResult = yield* channel
           .call(
             "zcode-agent",
             "subscribeConversationV4",
@@ -876,6 +885,7 @@ const makeSession = <E>(
             Effect.tapError(() =>
               Effect.gen(function* () {
                 yield* Ref.set(subscribedRef, false)
+                yield* Ref.set(mainSubscriptionIdRef, Option.none())
                 for (const disposer of addedDisposers) {
                   const idx = listenerDisposers.indexOf(disposer)
                   if (idx !== -1) listenerDisposers.splice(idx, 1)
@@ -884,6 +894,11 @@ const makeSession = <E>(
               })
             )
           )
+        const subscriptionId = decodeSubscriptionId(subscribeResult)
+        yield* Ref.set(
+          mainSubscriptionIdRef,
+          subscriptionId !== undefined ? Option.some(subscriptionId) : Option.none()
+        )
         yield* log.debug(`[session] subscribed conversation ${daemonSessionId}`)
       })
 
@@ -1264,7 +1279,7 @@ const makeSession = <E>(
         try {
           const { workspace } = yield* requireDaemonSession
           const channel = yield* getChannel
-          yield* channel.call(
+          const subscribeResult = yield* channel.call(
             "zcode-agent",
             "subscribeConversationV4",
             {
@@ -1275,21 +1290,19 @@ const makeSession = <E>(
             },
             30_000
           )
+          const subscriptionId = decodeSubscriptionId(subscribeResult)
           if (cancelledSubscribes.has(childSessionId)) {
             cancelledSubscribes.delete(childSessionId)
             yield* channel.call(
               "zcode-agent",
               "unsubscribeConversationV4",
-              {
-                sessionId: childSessionId,
-                workspacePath: workspace.workspacePath,
-                workspaceIdentity: workspace.workspaceIdentity
-              },
+              unsubscribeSessionArgs(childSessionId, workspace, subscriptionId),
               15_000
             )
             return
           }
           childTopics.add(childSessionId)
+          if (subscriptionId !== undefined) childSubscriptionIds.set(childSessionId, subscriptionId)
           yield* log.debug(`[session] subscribed child conversation ${childSessionId}`)
         } finally {
           inFlightSubscribes.delete(childSessionId)
@@ -1305,19 +1318,14 @@ const makeSession = <E>(
           if (!childTopics.has(childSessionId)) return
           childTopics.delete(childSessionId)
           cancelledSubscribes.delete(childSessionId)
+          const subscriptionId = childSubscriptionIds.get(childSessionId)
+          childSubscriptionIds.delete(childSessionId)
           const { workspace } = yield* requireDaemonSession
           const channel = yield* getChannel
-          // unsubscribeConversationV4 resolves the remembered route from the
-          // sessionId/workspace args (server-core.js 3.19.0:62069) — no
-          // subscriptionId to carry.
           yield* channel.call(
             "zcode-agent",
             "unsubscribeConversationV4",
-            {
-              sessionId: childSessionId,
-              workspacePath: workspace.workspacePath,
-              workspaceIdentity: workspace.workspaceIdentity
-            },
+            unsubscribeSessionArgs(childSessionId, workspace, subscriptionId),
             15_000
           )
           yield* log.debug(`[session] unsubscribed child conversation ${childSessionId}`)
@@ -1399,6 +1407,16 @@ const makeSession = <E>(
       sessionId: session.daemonSessionId,
       workspacePath: session.workspace.workspacePath,
       workspaceIdentity: session.workspace.workspaceIdentity
+    })
+    const unsubscribeSessionArgs = (
+      sessionId: string,
+      workspace: WorkspaceInfo,
+      subscriptionId: string | undefined
+    ) => ({
+      sessionId,
+      workspacePath: workspace.workspacePath,
+      workspaceIdentity: workspace.workspaceIdentity,
+      ...(subscriptionId !== undefined ? { subscriptionId } : {})
     })
     /** The same request with the Client's MCP servers — for the resume that creates a runtime. */
     const resumeArgs = (session: AttachedSession, mcpServers: readonly DaemonMcpServer[]) => ({
@@ -1492,19 +1510,31 @@ const makeSession = <E>(
       channel: ChannelClient<E>,
       session: AttachedSession
     ): Effect.fn.Return<void, ServeError> {
-      yield* Ref.set(subscribedRef, false)
-      for (const disposer of listenerDisposers.splice(0)) {
-        yield* disposer
-      }
-      yield* tolerate(
-        channel.call("zcode-agent", "unsubscribeConversationV4", lifecycleArgs(session), 15_000),
-        (cause) =>
-          log.debug(`[session] unsubscribeConversationV4 after the runtime was replaced skipped: ${renderError(cause)}`)
-      )
-      // A failed registration must not leave the session marked subscribed:
-      // every later attempt would return early and no frames would arrive.
-      yield* subscribeConversation(session.daemonSessionId, session.workspace, channel).pipe(
-        Effect.tapError(() => Ref.set(subscribedRef, false))
+      return yield* resubscribePermit.withPermit(
+        Effect.gen(function* () {
+          const prevSubId = Option.getOrUndefined(yield* Ref.getAndSet(mainSubscriptionIdRef, Option.none()))
+          yield* Ref.set(subscribedRef, false)
+          for (const disposer of listenerDisposers.splice(0)) {
+            yield* disposer
+          }
+          yield* tolerate(
+            channel.call(
+              "zcode-agent",
+              "unsubscribeConversationV4",
+              unsubscribeSessionArgs(session.daemonSessionId, session.workspace, prevSubId),
+              15_000
+            ),
+            (cause) =>
+              log.debug(
+                `[session] unsubscribeConversationV4 after the runtime was replaced skipped: ${renderError(cause)}`
+              )
+          )
+          // A failed registration must not leave the session marked subscribed:
+          // every later attempt would return early and no frames would arrive.
+          yield* subscribeConversation(session.daemonSessionId, session.workspace, channel).pipe(
+            Effect.tapError(() => Ref.set(subscribedRef, false))
+          )
+        })
       )
     })
 
@@ -2004,4 +2034,17 @@ const decodeSubagents = (result: unknown): SubagentsSnapshot | undefined => {
       items: parseEntries(r.ended?.items)
     }
   }
+}
+
+const SubscribeAckShape = Schema.Struct({
+  ack: Schema.optional(Schema.Struct({ subscriptionId: Schema.optional(Schema.String) })),
+  subscriptionId: Schema.optional(Schema.String)
+})
+const decodeSubscribeAckShape = Schema.decodeUnknownOption(SubscribeAckShape)
+
+const decodeSubscriptionId = (result: unknown): string | undefined => {
+  const opt = decodeSubscribeAckShape(result)
+  if (Option.isNone(opt)) return undefined
+  const id = opt.value.ack?.subscriptionId ?? opt.value.subscriptionId
+  return id !== undefined && id !== "" ? id : undefined
 }

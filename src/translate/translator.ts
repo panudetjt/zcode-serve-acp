@@ -361,6 +361,8 @@ export class FrameTranslator {
   private runningSubagentRows = new Map<number, { toolCallId: string; backgrounded: boolean; workId?: string }>()
   private runningBackgroundSubagentWorks = new Set<string>()
   private runningBackgroundOtherWorks = new Set<string>()
+  private runningOtherWorkInfo = new Map<string, { title: string; kind: string; name: string }>()
+  private runningOtherWorkCards = new Map<string, { toolCallId: string; title: string; kind: string; name: string }>()
   private workToTool = new Map<string, string>() // workId / childSessionId → toolCallId
   private backgroundedSubagentKeys = new Set<string>()
   private deliveredSubagentTools = new Set<string>()
@@ -406,6 +408,8 @@ export class FrameTranslator {
     this.runningSubagentRows.clear()
     this.runningBackgroundSubagentWorks.clear()
     this.runningBackgroundOtherWorks.clear()
+    this.runningOtherWorkInfo.clear()
+    this.runningOtherWorkCards.clear()
     this.workToTool.clear()
     this.backgroundedSubagentKeys.clear()
     this.deliveredSubagentTools.clear()
@@ -614,10 +618,89 @@ export class FrameTranslator {
     return childSessionId !== undefined && childSessionId !== "" ? childSessionId : undefined
   }
 
+  private formatOtherWorkInfo(
+    kind: string | undefined,
+    rawTitle: string | undefined
+  ): { title: string; kind: string; name: string } {
+    const name = kind ?? "bash"
+    const toolKind = name === "bash" ? "execute" : "other"
+    const trimmed = rawTitle?.trim()
+    const title =
+      trimmed !== undefined && trimmed !== ""
+        ? trimmed.startsWith("[Background]")
+          ? trimmed
+          : `[Background] ${trimmed}`
+        : name === "bash"
+          ? "[Background] command"
+          : "[Background] workflow"
+    return { title, kind: toolKind, name }
+  }
+
+  private emitOtherWorkCardStart(
+    workId: string,
+    info: { title: string; kind: string; name: string },
+    updates: AcpUpdate[]
+  ): void {
+    if (this.runningOtherWorkCards.has(workId)) return
+    const toolCallId = `bg_${workId}`
+    this.runningOtherWorkCards.set(workId, { toolCallId, ...info })
+    this.assistantStreamRowId = undefined
+    this.flushPendingThought(updates)
+    updates.push({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: info.title,
+      name: info.name,
+      kind: info.kind,
+      status: "in_progress",
+      _meta: { backgrounded: true, workId }
+    })
+  }
+
+  private emitOtherWorkCardEnd(
+    workId: string,
+    rawStatus: string | undefined,
+    rawTitle: string | undefined,
+    updates: AcpUpdate[]
+  ): void {
+    const card = this.runningOtherWorkCards.get(workId)
+    if (card === undefined) return
+    this.runningOtherWorkCards.delete(workId)
+    const status = rawStatus === "failed" ? "failed" : rawStatus === "cancelled" ? "cancelled" : "completed"
+    const title =
+      rawTitle !== undefined && rawTitle.trim() !== ""
+        ? this.formatOtherWorkInfo(card.name, rawTitle).title
+        : card.title
+    updates.push({
+      sessionUpdate: "tool_call_update",
+      toolCallId: card.toolCallId,
+      title,
+      name: card.name,
+      kind: card.kind,
+      status,
+      _meta: { backgrounded: true, workId }
+    })
+  }
+
+  private emitPendingOtherWorkCards(updates: AcpUpdate[]): void {
+    // Surface an in_progress companion tool card when holding the prompt open
+    // on background bash/workflow tasks (the launching Bash toolCall completed
+    // immediately at launch ACK), closing any preceding text stream cleanly so
+    // the UI shows what the Turn is still waiting for.
+    for (const workId of this.runningBackgroundOtherWorks) {
+      const info = this.runningOtherWorkInfo.get(workId)
+      if (info !== undefined) {
+        this.emitOtherWorkCardStart(workId, info, updates)
+      }
+    }
+  }
+
   private updateBackgroundWorks(
     list: unknown[] | undefined,
     batchStartsTurn: boolean,
-    deliveredInBatch?: Set<string>
+    deliveredInBatch?: Set<string>,
+    updates?: AcpUpdate[],
+    fromSnapshot = false
   ): void {
     if (list === undefined) return
     const prevRunningSubagents = new Set(this.runningBackgroundSubagentWorks)
@@ -635,10 +718,36 @@ export class FrameTranslator {
         // Track background bash/workflow tasks too so the Bridge keeps the
         // prompt open instead of letting idle session/close kill them before
         // their completion wake Turn arrives.
+        const rawTitle = str(work, "title")
         if (status === "running") {
           this.runningBackgroundOtherWorks.add(workId)
-        } else if (status === "resultPending" && prevRunningOther.has(workId) && !batchStartsTurn) {
-          this.undeliveredOtherWorks.set(workId, this.stalledTurnCompletions)
+          const info = this.formatOtherWorkInfo(kind, rawTitle)
+          this.runningOtherWorkInfo.set(workId, info)
+          if (updates !== undefined && !fromSnapshot) {
+            const existingCard = this.runningOtherWorkCards.get(workId)
+            if (existingCard !== undefined && existingCard.title !== info.title) {
+              existingCard.title = info.title
+              updates.push({
+                sessionUpdate: "tool_call_update",
+                toolCallId: existingCard.toolCallId,
+                title: info.title,
+                name: existingCard.name,
+                kind: existingCard.kind,
+                status: "in_progress",
+                _meta: { backgrounded: true, workId }
+              })
+            } else if (existingCard === undefined && !this.foregroundTurnActive) {
+              this.emitOtherWorkCardStart(workId, info, updates)
+            }
+          }
+        } else {
+          if (status === "resultPending" && prevRunningOther.has(workId) && !batchStartsTurn) {
+            this.undeliveredOtherWorks.set(workId, this.stalledTurnCompletions)
+          }
+          this.runningOtherWorkInfo.delete(workId)
+          if (updates !== undefined) {
+            this.emitOtherWorkCardEnd(workId, status, rawTitle, updates)
+          }
         }
         continue
       }
@@ -657,6 +766,18 @@ export class FrameTranslator {
           (deliveredInBatch === undefined || !deliveredInBatch.has(key))
         ) {
           this.undeliveredSubagentKeys.set(key, this.stalledTurnCompletions)
+        }
+      }
+    }
+    for (const workId of Array.from(this.runningOtherWorkInfo.keys())) {
+      if (!this.runningBackgroundOtherWorks.has(workId)) {
+        this.runningOtherWorkInfo.delete(workId)
+      }
+    }
+    if (updates !== undefined) {
+      for (const workId of Array.from(this.runningOtherWorkCards.keys())) {
+        if (!this.runningBackgroundOtherWorks.has(workId)) {
+          this.emitOtherWorkCardEnd(workId, undefined, undefined, updates)
         }
       }
     }
@@ -946,7 +1067,7 @@ export class FrameTranslator {
         }
       }
       const snapBgWorks = arr(envelope.snapshot, "backgroundWorks")
-      this.updateBackgroundWorks(snapBgWorks, false)
+      this.updateBackgroundWorks(snapBgWorks, false, undefined, updates, true)
       const windowRows: Row[] = []
       for (const item of arr(recAt(envelope.snapshot, "rows"), "window") ?? []) {
         const row = readRow(item)
@@ -1095,6 +1216,10 @@ export class FrameTranslator {
 
     const deltas = envelope?.deltas ?? []
     if (deltas.length === 0) {
+      if (turnComplete && !turnFailed && !turnCancelled && this.runningBackgroundOtherWorks.size > 0) {
+        this.emitPendingOtherWorkCards(updates)
+      }
+
       return this.result(updates, {
         turnComplete,
         assistantSettled,
@@ -1187,7 +1312,7 @@ export class FrameTranslator {
       if (op === "state.updated") {
         const patch = readPatch(delta)
         if (patch === undefined) continue
-        this.updateBackgroundWorks(patch.backgroundWorks, wakeDeliveryBatch, deliveredInBatch)
+        this.updateBackgroundWorks(patch.backgroundWorks, wakeDeliveryBatch, deliveredInBatch, updates, false)
         const control = patch.control
 
         const lastError =
@@ -1910,6 +2035,10 @@ export class FrameTranslator {
       // what keep the prompt open for the subagent still owed a delivery.
       this.undeliveredSubagentKeys.clear()
       this.undeliveredOtherWorks.clear()
+    }
+
+    if (turnComplete && !turnFailed && !turnCancelled && this.runningBackgroundOtherWorks.size > 0) {
+      this.emitPendingOtherWorkCards(updates)
     }
 
     return this.result(updates, {

@@ -2027,6 +2027,139 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(true)
     })
 
+    it("surfaces companion in_progress tool cards for background bash/workflow works and settles them on completion/failure/snapshot drop", () => {
+      const translator = new FrameTranslator(() => {})
+      translator.startTurn()
+
+      // Foreground turn launches background bash + workflow, streams text, then completes
+      const launchRes = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "bash_gate", kind: "bash", title: "Wait for gate", status: "running" },
+                  { workId: "wf_pipe", kind: "workflow", title: "", status: "running" }
+                ]
+              }
+            },
+            {
+              op: "row.appended",
+              row: { rowId: 2, kind: "assistantText", text: "Waiting on checks", state: "complete" }
+            },
+            { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+      const startCards = launchRes.updates.filter((u) => u.sessionUpdate === "tool_call")
+      expect(startCards).toHaveLength(2)
+      expect(startCards[0]).toMatchObject({
+        sessionUpdate: "tool_call",
+        toolCallId: "bg_bash_gate",
+        kind: "execute",
+        name: "bash",
+        title: "[Background] Wait for gate",
+        status: "in_progress",
+        _meta: { backgrounded: true, workId: "bash_gate" }
+      })
+      expect(startCards[1]).toMatchObject({
+        sessionUpdate: "tool_call",
+        toolCallId: "bg_wf_pipe",
+        kind: "other",
+        name: "workflow",
+        title: "[Background] workflow",
+        status: "in_progress",
+        _meta: { backgrounded: true, workId: "wf_pipe" }
+      })
+
+      // Mid-wait title update + newly started work while foreground turn is closed emit updates immediately
+      const midWaitRes = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "bash_gate", kind: "bash", title: "[Background] Running build", status: "running" },
+                  { workId: "wf_pipe", kind: "workflow", title: "", status: "failed" },
+                  { workId: "bash_2", kind: "bash", title: "   ", status: "running" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(midWaitRes.updates).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "bg_bash_gate",
+            title: "[Background] Running build",
+            status: "in_progress"
+          }),
+          expect.objectContaining({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "bg_wf_pipe",
+            status: "failed"
+          }),
+          expect.objectContaining({
+            sessionUpdate: "tool_call",
+            toolCallId: "bg_bash_2",
+            title: "[Background] command",
+            status: "in_progress"
+          })
+        ])
+      )
+
+      // Result pending settles bash_gate completed; snapshot dropping bash_2 closes its card cleanly
+      const settleRes = translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "bash_gate", kind: "bash", title: "Gate passed", status: "resultPending" },
+                  { workId: "bash_2", kind: "bash", status: "running" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(settleRes.updates).toContainEqual(
+        expect.objectContaining({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "bg_bash_gate",
+          title: "[Background] Gate passed",
+          status: "completed"
+        })
+      )
+
+      const snapshotDropRes = translator.fold({
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            seq: 99,
+            backgroundWorks: [],
+            rows: { window: [] }
+          }
+        }
+      })
+      expect(snapshotDropRes.updates).toContainEqual(
+        expect.objectContaining({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "bg_bash_2",
+          status: "completed"
+        })
+      )
+    })
+
     it("clears undelivered flag when wake Turn delivers applyBackgroundTaskNotification before SubagentStopped", () => {
       const translator = new FrameTranslator(() => {})
       translator.startTurn()

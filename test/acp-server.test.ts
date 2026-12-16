@@ -1856,7 +1856,7 @@ describe("AcpServer Effect handler", () => {
   })
 
   test("background subagent edge cases: fast mid-turn finish, no-wake grace timeout, cancel, and bash background isolation", async () => {
-    const { testServer, sendFrame, run, adjust, runPrompt } = makeBackgroundSubagentHarness({
+    const { testServer, sendFrame, sessionUpdates, run, adjust, runPrompt } = makeBackgroundSubagentHarness({
       subagentWakeGraceMs: 60
     })
 
@@ -1990,11 +1990,20 @@ describe("AcpServer Effect handler", () => {
       },
       { op: "row.upserted", row: { rowId: 30, kind: "turnHeader", state: "completedSuccess" } }
     ])
-    // Still running in daemon: prompt must stay open so idle session/close does not kill it
+    // Still running in daemon: prompt must stay open so idle session/close does not kill it,
+    // and ACP surfaces an in_progress companion card for the background command.
     await adjust(100)
     expect(bashFiber.pollUnsafe()).toBeUndefined()
+    expect(sessionUpdates()).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: "tool_call",
+        toolCallId: "bg_bash_cov",
+        kind: "execute",
+        status: "in_progress"
+      })
+    )
 
-    // Background bash finishes -> resultPending -> wake turn delivers result and closes cleanly
+    // Background bash finishes -> resultPending -> card completes, wake turn delivers result and closes cleanly
     await sendFrame([
       {
         op: "state.updated",
@@ -2003,6 +2012,13 @@ describe("AcpServer Effect handler", () => {
         }
       }
     ])
+    expect(sessionUpdates()).toContainEqual(
+      expect.objectContaining({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "bg_bash_cov",
+        status: "completed"
+      })
+    )
     await sendFrame([
       { op: "row.appended", row: { rowId: 31, kind: "turnHeader", state: "running" } },
       {

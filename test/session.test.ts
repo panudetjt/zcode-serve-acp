@@ -1482,6 +1482,100 @@ describe("ServeSession teardown edge", () => {
     }
   })
 
+  test("resyncConversation and unsubscribeChild forward remembered ack.subscriptionId to unsubscribeConversationV4", async () => {
+    let subSeq = 0
+    const unsubCalls: Array<Record<string, unknown>> = []
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("Not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, msg) {
+          const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+          const decoded = decodeRpcMessage(raw)
+          const type = decoded.header[0]
+          const id = decoded.header[1] as number
+          if (type !== MSG.Promise) return
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          const arg = ((decoded.body as unknown[])?.[0] ?? {}) as Record<string, unknown>
+
+          if (channel === "project" && method === "saveProject") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "p-subid" } }))
+          } else if (channel === "zcode-session" && method === "createSession") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-subid" }))
+          } else if (channel === "zcode-agent" && method === "subscribeConversationV4") {
+            subSeq += 1
+            ws.send(
+              encodeRpcMessage([MSG.PromiseSuccess, id], {
+                ack: { subscriptionId: `sub_${arg["sessionId"]}_${subSeq}` }
+              })
+            )
+          } else if (channel === "zcode-agent" && method === "unsubscribeConversationV4") {
+            unsubCalls.push(arg)
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+          } else {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { hello: true }))
+          }
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/subid", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+      // Let detached initial subscribe complete before resyncing
+      yield* Effect.yieldNow
+      yield* session.subscribeChild("child-subid")
+      // Concurrent resyncs serialize and pass the prior ack.subscriptionId cleanly
+      yield* Effect.all([session.resyncConversation, session.resyncConversation], { concurrency: 2 })
+      yield* session.unsubscribeChild("child-subid")
+      yield* session.dispose
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+
+    expect(unsubCalls.map((c) => [c["sessionId"], c["subscriptionId"]])).toEqual([
+      ["sess-subid", "sub_sess-subid_1"],
+      ["sess-subid", "sub_sess-subid_3"],
+      ["child-subid", "sub_child-subid_2"]
+    ])
+  })
+
   test("resyncConversation reconnects once when preflight fails without double-subscribing", async () => {
     let connections = 0
     let subscribeCount = 0
