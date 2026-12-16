@@ -1692,4 +1692,89 @@ describe("ServeSession teardown edge", () => {
       server.stop(true)
     }
   })
+
+  test("resyncConversation reports unloaded/faulted lifecycle when runtime stopped silently", async () => {
+    let lifecycleState = "ready"
+    const lifecycleEvents: unknown[] = []
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response("not found", { status: 404 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(encodeRpcMessage([MSG.Initialize]))
+        },
+        message(ws, message) {
+          const raw = typeof message === "string" ? Buffer.from(message) : new Uint8Array(message)
+          const decoded = decodeRpcMessage(raw)
+          if (decoded.header[0] !== MSG.Promise) return
+          const id = decoded.header[1] as number
+          const channel = decoded.header[2] as string
+          const method = decoded.header[3] as string
+          if (channel === "project" && (method === "findProject" || method === "saveProject")) {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { project: { id: "p-life", path: "/test/life" } }))
+            return
+          }
+          if (channel === "zcode-session" && method === "createSession") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { sessionId: "sess-life" }))
+            return
+          }
+          if (channel === "zcode-agent" && method === "getSessionLifecycle") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { state: lifecycleState, generation: 1 }))
+            return
+          }
+          if (channel === "zcode-agent" && method === "subscribeConversationV4") {
+            ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], { ok: true }))
+            return
+          }
+          ws.send(encodeRpcMessage([MSG.PromiseSuccess, id], {}))
+        }
+      }
+    })
+
+    const mockDaemon: Daemon["Service"] = {
+      connect: Effect.succeed({
+        status: { host: "localhost", port: server.port ?? 0, state: "ready" },
+        token: "tok",
+        wsPath: "/ws"
+      }),
+      readStatus: Effect.succeed({ host: "localhost", port: server.port ?? 0, state: "ready" }),
+      getCapability: () => Effect.succeed("cap")
+    }
+
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/life", {
+        onConversationFrame: () => Effect.void,
+        onChildFrame: () => Effect.void,
+        onLifecycle: (p) =>
+          Effect.sync(() => {
+            lifecycleEvents.push(p)
+          }),
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+      lifecycleState = "unloaded"
+      yield* session.resyncConversation
+      expect(lifecycleEvents).toEqual([{ state: "unloaded" }])
+      yield* session.dispose
+    }).pipe(
+      Effect.provide(ServeSessionFactory.layerNoDeps),
+      Effect.provide(Layer.succeed(Daemon, mockDaemon)),
+      Effect.provide(Layer.succeed(BridgeExit, fakeBridgeExit)),
+      Effect.provide(BunSocket.layerWebSocketConstructor),
+      Effect.provide(Log.layerQuiet),
+      Effect.scoped
+    )
+
+    try {
+      await Effect.runPromise(prog)
+    } finally {
+      server.stop(true)
+    }
+  })
 })

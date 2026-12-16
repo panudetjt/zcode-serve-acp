@@ -1543,6 +1543,17 @@ const makeSession = <E>(
       const outcome = yield* Effect.result(resubscribeConversation(got.success, session.value))
       if (Result.isSuccess(outcome)) {
         yield* log.debug("[session] conversation resynced — the daemon replays its current rows")
+        const lifecycle = yield* readLifecycle(got.success)
+        if (
+          Option.isSome(lifecycle) &&
+          (lifecycle.value.state === "faulted" ||
+            lifecycle.value.state === "stopping" ||
+            lifecycle.value.state === "unloaded")
+        ) {
+          yield* tolerate(handlers.onLifecycle({ state: lifecycle.value.state }), (cause) =>
+            log.debug(`[session] resync lifecycle dispatch failed: ${renderError(cause)}`)
+          )
+        }
         return
       }
       if (yield* Ref.get(disposedRef)) return

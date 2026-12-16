@@ -1889,11 +1889,11 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(rErr.updates[0]!.status).toBe("failed")
     })
 
-    it("tracks patch.backgroundWorks for subagents only, ignores bash/resultPending, and distinguishes foreground turns", () => {
+    it("tracks patch.backgroundWorks for subagents separately from bash/workflow while keeping background work open", () => {
       const translator = new FrameTranslator(() => {})
       translator.startTurn()
 
-      // Non-subagent background works do not keep the prompt open
+      // Non-subagent background works keep hasRunningBackgroundWork open without setting hasRunningBackgroundSubagents
       translator.fold({
         payload: {
           kind: "deltas",
@@ -1902,7 +1902,7 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
               op: "state.updated",
               patch: {
                 backgroundWorks: [
-                  { workId: "bash_1", kind: "bash", title: "bun dev", status: "running" },
+                  { workId: "bash_1", kind: "bash", title: "yarn check:coverage", status: "running" },
                   { workId: "wf_1", kind: "workflow", title: "pipeline", status: "running" }
                 ]
               }
@@ -1911,6 +1911,51 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
         }
       })
       expect(translator.hasRunningBackgroundSubagents()).toBe(false)
+      expect(translator.hasRunningBackgroundWork()).toBe(true)
+
+      // Transitioning bash work to resultPending arms undelivered background result, cleared on wake delivery
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "bash_1", kind: "bash", title: "yarn check:coverage", status: "resultPending" },
+                  { workId: "wf_1", kind: "workflow", title: "pipeline", status: "cancelled" }
+                ]
+              }
+            },
+            { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+      expect(translator.hasRunningBackgroundWork()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundSubagentResult()).toBe(false)
+      expect(translator.hasUndeliveredBackgroundResult()).toBe(true)
+
+      // Daemon backgroundResult wake Turn clears undeliveredOtherWorks
+      translator.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 2, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 3,
+                kind: "userInput",
+                origin: "backgroundResult",
+                originMeta: { backgroundSource: "bash", workId: "bash_1" },
+                text: "<task-notification>done</task-notification>"
+              }
+            },
+            { op: "row.upserted", row: { rowId: 2, kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+      expect(translator.hasUndeliveredBackgroundResult()).toBe(false)
 
       // Running subagent work marks background subagent active
       translator.fold({
@@ -3591,6 +3636,152 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(done.turnComplete).toBe(true)
       expect(done.hasActiveWork).toBe(false)
       expect(t.hasForegroundTurn()).toBe(false)
+    })
+
+    it("seeds historical assistant/reasoning rows from snapshot.rows.window so row.upserted does not re-emit old text", () => {
+      const t = new FrameTranslator(() => {})
+      // Initial subscribe snapshot on session/load (before startTurn)
+      const snapRes = t.fold(
+        snapshotFrame([
+          { rowId: 10, turnId: "t27", kind: "turnHeader", sourceCommandId: "cmd-27", state: "completedSuccess" },
+          {
+            rowId: 11,
+            turnId: "t27",
+            kind: "reasoning",
+            text: "Thinking from turn 27",
+            state: "complete"
+          },
+          {
+            rowId: 12,
+            turnId: "t27",
+            kind: "assistantText",
+            text: "สถานะตอนนี้: yarn test:changed ผ่านแล้ว",
+            state: "complete",
+            actions: { canRetry: true, canFork: true }
+          },
+          {
+            rowId: 13,
+            turnId: "t26",
+            kind: "assistantText",
+            text: "Earlier failed step",
+            state: "failed"
+          }
+        ])
+      )
+      expect(snapRes.updates).toHaveLength(0)
+
+      // Next turn starts; daemon emits row.upserted on row 12 (canRetry cleared) and row 13
+      t.startTurn()
+      t.setExpectedSourceCommandId("cmd-28")
+      const onStart = t.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              rowId: 14,
+              op: "row.appended",
+              row: { rowId: 14, turnId: "t28", kind: "turnHeader", sourceCommandId: "cmd-28", state: "running" }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 12,
+                turnId: "t27",
+                kind: "assistantText",
+                text: "สถานะตอนนี้: yarn test:changed ผ่านแล้ว",
+                state: "complete",
+                actions: { canFork: true }
+              }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 13,
+                turnId: "t26",
+                kind: "assistantText",
+                text: "Earlier failed step",
+                state: "failed"
+              }
+            }
+          ]
+        }
+      })
+      expect(onStart.updates.filter((u) => u.sessionUpdate === "agent_message_chunk")).toHaveLength(0)
+      expect(onStart.turnFailed).toBe(false)
+      expect(onStart.assistantSettled).toBe(false)
+
+      // Subsequent text in the new turn still streams normally
+      const newReply = t.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: { rowId: 15, turnId: "t28", kind: "assistantText", text: "ยังไม่เสร็จครับ", state: "streaming" }
+            }
+          ]
+        }
+      })
+      expect(newReply.updates).toEqual([
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ยังไม่เสร็จครับ" } }
+      ])
+    })
+
+    it("prunes stale runningSubagentRows and reconciles settled snapshot.control on resync", () => {
+      const t = new FrameTranslator(() => {})
+      t.startTurn()
+      t.fold({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            { op: "row.appended", row: { rowId: 1, kind: "turnHeader", state: "running" } },
+            {
+              op: "row.appended",
+              row: {
+                rowId: 2,
+                kind: "subagent",
+                parentToolCallId: "call_stale",
+                subagentType: "Explore",
+                status: "running",
+                childSessionId: "child_stale",
+                backgrounded: true,
+                workId: "w_stale"
+              }
+            },
+            {
+              op: "state.updated",
+              patch: {
+                backgroundWorks: [
+                  { workId: "w_stale", kind: "subagent", status: "running", childSessionId: "child_stale" }
+                ]
+              }
+            }
+          ]
+        }
+      })
+      expect(t.hasRunningBackgroundWork()).toBe(true)
+
+      // Resync snapshot reports control settled + empty backgroundWorks (missed completion frames)
+      const resync = t.fold({
+        payload: {
+          kind: "snapshot",
+          snapshot: {
+            control: { phase: "completedSuccess", activeWorks: [] },
+            pendingInteractions: [],
+            backgroundWorks: [],
+            rows: {
+              window: [
+                { rowId: 1, kind: "turnHeader", state: "completedSuccess" },
+                { rowId: 2, kind: "subagent", status: "success", childSessionId: "child_stale" }
+              ]
+            }
+          }
+        }
+      })
+      expect(resync.turnComplete).toBe(true)
+      expect(resync.hasActiveWork).toBe(false)
+      expect(t.hasRunningBackgroundWork()).toBe(false)
+      expect(t.hasRunningBackgroundSubagents()).toBe(false)
     })
   })
 })

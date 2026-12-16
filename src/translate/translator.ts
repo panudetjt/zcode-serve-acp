@@ -315,6 +315,7 @@ export class FrameTranslator {
   private rowKind = new Map<number, string>()
   private rowTool = new Map<number, ToolInfo>()
   private toolOutput = new Map<number, string>()
+  private terminalRowStates = new Map<number, string>()
   private unknownOps = new Map<string, number>()
   private unknownKinds = new Map<string, number>()
   private turnHeaderState?: string
@@ -359,6 +360,7 @@ export class FrameTranslator {
   // running until the child finishes and wakes a follow-up Turn).
   private runningSubagentRows = new Map<number, { toolCallId: string; backgrounded: boolean; workId?: string }>()
   private runningBackgroundSubagentWorks = new Set<string>()
+  private runningBackgroundOtherWorks = new Set<string>()
   private workToTool = new Map<string, string>() // workId / childSessionId → toolCallId
   private backgroundedSubagentKeys = new Set<string>()
   private deliveredSubagentTools = new Set<string>()
@@ -369,6 +371,7 @@ export class FrameTranslator {
   // Values store the stalled-turn epoch when armed so orphaned markers expire
   // after UNDELIVERED_MARKER_TTL_TURNS non-delivering foreground turn completions.
   private undeliveredSubagentKeys = new Map<string, number>()
+  private undeliveredOtherWorks = new Map<string, number>()
   private foregroundTurnActive = false
   /** Row id of the active foreground turnHeader, used to ignore mid-turn upserts of the same turn. */
   private activeTurnHeaderRowId?: number
@@ -402,10 +405,12 @@ export class FrameTranslator {
     this.childFailLineDrawn.clear()
     this.runningSubagentRows.clear()
     this.runningBackgroundSubagentWorks.clear()
+    this.runningBackgroundOtherWorks.clear()
     this.workToTool.clear()
     this.backgroundedSubagentKeys.clear()
     this.deliveredSubagentTools.clear()
     this.undeliveredSubagentKeys.clear()
+    this.undeliveredOtherWorks.clear()
     this.foregroundTurnActive = true
     this.activeTurnHeaderRowId = undefined
     this.expectedSourceCommandId = undefined
@@ -504,6 +509,14 @@ export class FrameTranslator {
         )
       }
     }
+    for (const [workId, armedAt] of this.undeliveredOtherWorks) {
+      if (this.stalledTurnCompletions - armedAt >= UNDELIVERED_MARKER_TTL_TURNS) {
+        this.undeliveredOtherWorks.delete(workId)
+        this.log(
+          `[translate] expired undelivered background work marker ${workId} after ${UNDELIVERED_MARKER_TTL_TURNS} completed foreground turns without a delivery`
+        )
+      }
+    }
   }
 
   /** Emit every deferred reasoning suffix as one thought chunk per row, in arrival order. */
@@ -556,6 +569,11 @@ export class FrameTranslator {
     return false
   }
 
+  /** Whether any background work (subagent, bash, or workflow) is still running. */
+  hasRunningBackgroundWork(): boolean {
+    return this.hasRunningBackgroundSubagents() || this.runningBackgroundOtherWorks.size > 0
+  }
+
   /**
    * Whether any background subagent finished before its wake Turn started (e.g. a
    * fast subagent settled mid-launch-Turn, or a second subagent finished while
@@ -564,6 +582,11 @@ export class FrameTranslator {
    */
   hasUndeliveredBackgroundSubagentResult(): boolean {
     return this.undeliveredSubagentKeys.size > 0
+  }
+
+  /** Whether any background work (subagent, bash, or workflow) finished and awaits its wake Turn. */
+  hasUndeliveredBackgroundResult(): boolean {
+    return this.hasUndeliveredBackgroundSubagentResult() || this.undeliveredOtherWorks.size > 0
   }
 
   private hasRunningSubagentForTool(toolCallId: string): boolean {
@@ -597,15 +620,28 @@ export class FrameTranslator {
     deliveredInBatch?: Set<string>
   ): void {
     if (list === undefined) return
-    const prevRunning = new Set(this.runningBackgroundSubagentWorks)
+    const prevRunningSubagents = new Set(this.runningBackgroundSubagentWorks)
+    const prevRunningOther = new Set(this.runningBackgroundOtherWorks)
     this.runningBackgroundSubagentWorks.clear()
+    this.runningBackgroundOtherWorks.clear()
     for (const item of list) {
       const work = rec(item)
-      if (str(work, "kind") !== "subagent") continue
+      const kind = str(work, "kind")
       const workId = str(work, "workId") ?? str(work, "childSessionId")
       if (workId === undefined || workId === "") continue
       const childSessionId = str(work, "childSessionId")
       const status = str(work, "status")
+      if (kind !== "subagent") {
+        // Track background bash/workflow tasks too so the Bridge keeps the
+        // prompt open instead of letting idle session/close kill them before
+        // their completion wake Turn arrives.
+        if (status === "running") {
+          this.runningBackgroundOtherWorks.add(workId)
+        } else if (status === "resultPending" && prevRunningOther.has(workId) && !batchStartsTurn) {
+          this.undeliveredOtherWorks.set(workId, this.stalledTurnCompletions)
+        }
+        continue
+      }
       // Only `status === "running"` keeps the prompt open indefinitely.
       // `resultPending` stays in snapshot.backgroundWorks after delivery
       // (product-projection.ts:5176), so treating it as running would hang.
@@ -613,7 +649,7 @@ export class FrameTranslator {
         this.runningBackgroundSubagentWorks.add(workId)
         const key = this.resolveSubagentKey(workId, childSessionId)
         if (key !== undefined) this.backgroundedSubagentKeys.add(key)
-      } else if (status === "resultPending" && prevRunning.has(workId) && !batchStartsTurn) {
+      } else if (status === "resultPending" && prevRunningSubagents.has(workId) && !batchStartsTurn) {
         const key = this.resolveSubagentKey(workId, childSessionId)
         if (
           key !== undefined &&
@@ -622,6 +658,56 @@ export class FrameTranslator {
         ) {
           this.undeliveredSubagentKeys.set(key, this.stalledTurnCompletions)
         }
+      }
+    }
+  }
+
+  /**
+   * Prunes stale `runningSubagentRows` entries when an authoritative snapshot
+   * reports they are no longer running in `backgroundWorks`, `subagents.running`,
+   * or `rows.window` (e.g. after a missed SubagentStopped frame or runtime reset).
+   */
+  private pruneStaleRunningSubagents(
+    snapBgWorks: unknown[],
+    snapRunningSubagents: unknown[] | undefined,
+    windowRows: readonly Row[]
+  ): void {
+    if (this.runningSubagentRows.size === 0) return
+    const liveIds = new Set<string>()
+    for (const item of snapBgWorks) {
+      const work = rec(item)
+      if (str(work, "status") !== "running") continue
+      const workId = str(work, "workId")
+      if (workId !== undefined && workId !== "") liveIds.add(workId)
+      const childId = str(work, "childSessionId")
+      if (childId !== undefined && childId !== "") liveIds.add(childId)
+    }
+    for (const item of snapRunningSubagents ?? []) {
+      const sub = rec(item)
+      const childId = str(sub, "childSessionId")
+      if (childId !== undefined && childId !== "") liveIds.add(childId)
+      const toolCallId = str(sub, "toolCallId")
+      if (toolCallId !== undefined && toolCallId !== "") liveIds.add(toolCallId)
+    }
+    const liveRowIds = new Set<number>()
+    for (const row of windowRows) {
+      if (row.kind !== "subagent") continue
+      const status = normalizeStatus(str(row.raw, "status"))
+      if (status === "in_progress" || status === "pending") {
+        liveRowIds.add(row.rowId)
+      }
+    }
+    for (const [rowId, entry] of this.runningSubagentRows) {
+      if (!entry.backgrounded) continue
+      if (liveRowIds.has(rowId)) continue
+      const childId = this.toolChild.get(entry.toolCallId)
+      const isLive =
+        liveIds.has(entry.toolCallId) ||
+        (entry.workId !== undefined && liveIds.has(entry.workId)) ||
+        (childId !== undefined && liveIds.has(childId))
+      if (!isLive) {
+        this.runningSubagentRows.delete(rowId)
+        this.activeItemIds.delete(rowId)
       }
     }
   }
@@ -859,7 +945,16 @@ export class FrameTranslator {
           if (interaction !== undefined) pendingInteractions.push(interaction)
         }
       }
-      this.updateBackgroundWorks(arr(envelope.snapshot, "backgroundWorks"), false)
+      const snapBgWorks = arr(envelope.snapshot, "backgroundWorks")
+      this.updateBackgroundWorks(snapBgWorks, false)
+      const windowRows: Row[] = []
+      for (const item of arr(recAt(envelope.snapshot, "rows"), "window") ?? []) {
+        const row = readRow(item)
+        if (row !== undefined) windowRows.push(row)
+      }
+      if (snapBgWorks !== undefined) {
+        this.pruneStaleRunningSubagents(snapBgWorks, arr(recAt(envelope.snapshot, "subagents"), "running"), windowRows)
+      }
       // A subscription's first frame is the topic snapshot (`kind: "snapshot"`,
       // payload.snapshot.rows.window — zcode-protocol-v4 transport.ts; snapshot
       // frames open at fromSeq 0). The replayed turnHeader state is the ground
@@ -869,16 +964,24 @@ export class FrameTranslator {
       // have set. Guarded to the header row this turn is tracking — history
       // rows (older turns' own rowIds, and every row seen before startTurn
       // cleared the tracker) must not end the current turn.
-      for (const item of arr(recAt(envelope.snapshot, "rows"), "window") ?? []) {
-        const row = readRow(item)
-        if (row === undefined || row.kind !== "turnHeader") continue
+      let matchedHeader: Row | undefined
+      const nonTrackedTurnIds = new Set<string>()
+      for (const row of windowRows) {
+        if (row.kind !== "turnHeader") continue
         const matchesTrackedHeader =
           this.activeTurnHeaderRowId !== undefined
             ? this.activeTurnHeaderRowId === row.rowId
             : this.expectedSourceCommandId !== undefined &&
               str(row.raw, "sourceCommandId") === this.expectedSourceCommandId
-        if (!matchesTrackedHeader) continue
-        const outcome = this.foldTurnHeader(row, updates, false)
+        if (matchesTrackedHeader) {
+          matchedHeader = row
+        } else {
+          const turnId = str(row.raw, "turnId")
+          if (turnId !== undefined) nonTrackedTurnIds.add(turnId)
+        }
+      }
+      if (matchedHeader !== undefined) {
+        const outcome = this.foldTurnHeader(matchedHeader, updates, false)
         if (outcome.complete) {
           turnComplete = true
           this.activeWorksCount = 0
@@ -888,6 +991,104 @@ export class FrameTranslator {
             errorMessage = outcome.errorMessage
           }
           if (outcome.cancelled) turnCancelled = true
+        }
+      }
+      // Seed historical assistant/reasoning text from snapshot.rows.window so
+      // a subsequent row.upserted on an older row (e.g. actions.canRetry
+      // cleared when a new turn starts) does not re-emit the entire old text.
+      const matchedTurnId = matchedHeader !== undefined ? str(matchedHeader.raw, "turnId") : undefined
+      for (const row of windowRows) {
+        const rowTurnId = str(row.raw, "turnId")
+        const isHistorical =
+          !this.foregroundTurnActive ||
+          (matchedHeader !== undefined
+            ? row.rowId < matchedHeader.rowId ||
+              (rowTurnId !== undefined && matchedTurnId !== undefined && rowTurnId !== matchedTurnId)
+            : this.activeTurnHeaderRowId !== undefined
+              ? row.rowId < this.activeTurnHeaderRowId
+              : (rowTurnId !== undefined && nonTrackedTurnIds.has(rowTurnId)) ||
+                this.expectedSourceCommandId !== undefined)
+        const lowerKind = row.kind.toLowerCase()
+        if (isHistorical) {
+          this.rowKind.set(row.rowId, row.kind)
+          if (lowerKind.includes("assistant") || lowerKind.includes("reasoning") || lowerKind.includes("thought")) {
+            const text = str(row.raw, "text") ?? ""
+            const prev = this.rowText.get(row.rowId) ?? ""
+            if (text.length > prev.length) {
+              this.rowText.set(row.rowId, text)
+            }
+            const state = (str(row.raw, "state") ?? "").toLowerCase()
+            if (
+              state.includes("complete") ||
+              state.includes("fail") ||
+              state.includes("error") ||
+              state.includes("interrupt") ||
+              state.includes("cancel")
+            ) {
+              this.terminalRowStates.set(row.rowId, state)
+            }
+          }
+        }
+        // Reconcile stale active items if the snapshot shows them terminal.
+        if (lowerKind === "subagent" || lowerKind === "toolcall" || lowerKind.includes("tool")) {
+          const status = normalizeStatus(str(row.raw, "status") ?? str(row.raw, "state"))
+          if (status === "completed" || status === "failed" || status === "cancelled") {
+            this.activeItemIds.delete(row.rowId)
+            this.runningSubagentRows.delete(row.rowId)
+          }
+        }
+      }
+      // Reconcile snapshot.control when an observed turn already settled in the
+      // daemon (e.g. resync after a lost completion frame or runtime stop).
+      const snapControl = recAt(envelope.snapshot, "control")
+      if (snapControl !== undefined) {
+        const snapPhase = str(snapControl, "phase")
+        const snapLastError =
+          snapControl["lastError"] !== undefined && snapControl["lastError"] !== null
+            ? rec(snapControl["lastError"])
+            : undefined
+        const snapActiveWorks = arr(snapControl, "activeWorks")
+        const snapSessionEnded = bool(snapControl, "sessionEnded")
+        if (snapActiveWorks !== undefined) {
+          this.activeWorksCount = snapActiveWorks.length
+        }
+        const hadObservedTurn = this.activeTurnHeaderRowId !== undefined || this.wakeTurnOpen
+        if (snapLastError !== undefined && hadObservedTurn) {
+          this.assistantStreamRowId = undefined
+          this.flushPendingThought(updates)
+          this.turnPhase = undefined
+          this.turnHeaderState = undefined
+          this.activeWorksCount = 0
+          this.activeItemIds.clear()
+          this.completeForegroundTurn()
+          turnComplete = true
+          turnFailed = true
+          errorMessage = str(snapLastError, "message") ?? `Daemon error: ${str(snapLastError, "code") ?? "?"}`
+        } else if (
+          (snapPhase === "completedSuccess" ||
+            snapPhase === "completedInterrupted" ||
+            snapPhase === "error" ||
+            snapPhase === "idle" ||
+            snapSessionEnded === true) &&
+          (snapActiveWorks === undefined || snapActiveWorks.length === 0) &&
+          (snapshotPending === undefined || snapshotPending.length === 0)
+        ) {
+          this.turnPhase = undefined
+          if (hadObservedTurn) {
+            this.assistantStreamRowId = undefined
+            this.flushPendingThought(updates)
+            this.turnHeaderState = undefined
+            this.activeWorksCount = 0
+            this.activeItemIds.clear()
+            this.completeForegroundTurn()
+            turnComplete = true
+            if (snapPhase === "error") {
+              turnFailed = true
+              errorMessage = "Turn execution failed in daemon"
+            } else if (snapPhase === "completedInterrupted") {
+              turnCancelled = true
+            }
+          }
         }
       }
     }
@@ -970,7 +1171,9 @@ export class FrameTranslator {
             simHeaderRowId = row.rowId
           }
         }
-        if (row.kind === "userInput") sawUserInput = true
+        if (row.kind === "userInput" && str(row.raw, "origin") !== "backgroundResult") {
+          sawUserInput = true
+        }
       }
     }
     if (sawUserInput) {
@@ -1200,7 +1403,20 @@ export class FrameTranslator {
         }
         continue
       }
-      if (kind === "userInput" || kind === "meta") continue
+      if (kind === "userInput") {
+        if (str(row.raw, "origin") === "backgroundResult") {
+          const originMeta = recAt(row.raw, "originMeta")
+          const workId = str(originMeta, "workId")
+          if (workId !== undefined && this.undeliveredOtherWorks.delete(workId)) {
+            this.deliveredInCurrentTurn = true
+          } else if (this.undeliveredOtherWorks.size > 0) {
+            this.undeliveredOtherWorks.clear()
+            this.deliveredInCurrentTurn = true
+          }
+        }
+        continue
+      }
+      if (kind === "meta") continue
 
       if (kind === "timelineMarker") {
         const marker = recAt(row.raw, "marker")
@@ -1278,9 +1494,11 @@ export class FrameTranslator {
         const text = str(row.raw, "text") ?? ""
         const prev = this.rowText.get(rowId) ?? ""
         const isAssistant = kind.includes("assistant")
-        if (text.length > prev.length) {
+        const grew = text.length > prev.length
+        if (grew) {
           const suffix = text.slice(prev.length)
           this.rowText.set(rowId, text)
+          this.terminalRowStates.delete(rowId)
           if (isAssistant) {
             // A new assistant rowId means the previous step is done — flush
             // its deferred reasoning before the new step's first chunk so
@@ -1308,17 +1526,19 @@ export class FrameTranslator {
           }
         }
         const state = (str(row.raw, "state") ?? "").toLowerCase()
-        if (state.includes("fail") || state.includes("error")) {
-          if (isAssistant) this.assistantStreamRowId = undefined
-          this.flushPendingThought(updates)
-          turnComplete = true
-          turnFailed = true
-          errorMessage = str(recAt(row.raw, "error"), "message") ?? "Assistant generation failed"
-        } else if (state.includes("complete") && isAssistant) {
-          assistantSettled = true
-          // The step's text is done — let any mid-text thinking surface now.
-          this.assistantStreamRowId = undefined
-          this.flushPendingThought(updates)
+        if (grew || this.terminalRowStates.get(rowId) !== state) {
+          if (state.includes("fail") || state.includes("error")) {
+            if (isAssistant) this.assistantStreamRowId = undefined
+            this.flushPendingThought(updates)
+            turnComplete = true
+            turnFailed = true
+            errorMessage = str(recAt(row.raw, "error"), "message") ?? "Assistant generation failed"
+          } else if (state.includes("complete") && isAssistant) {
+            assistantSettled = true
+            // The step's text is done — let any mid-text thinking surface now.
+            this.assistantStreamRowId = undefined
+            this.flushPendingThought(updates)
+          }
         }
         continue
       }
@@ -1607,6 +1827,16 @@ export class FrameTranslator {
           (this.hasRunningSubagentForTool(resolvedToolCallId) ||
             this.undeliveredSubagentKeys.has(resolvedToolCallId) ||
             this.backgroundedSubagentKeys.has(resolvedToolCallId))
+        if (
+          (this.wakeTurnOpen || wakeDeliveryBatch) &&
+          !isTrackedBackgroundSubagent &&
+          this.undeliveredOtherWorks.size > 0
+        ) {
+          // A wake Turn for a background bash/workflow task updates its toolCall row
+          // via applyBackgroundTaskNotificationBlock without carrying workId.
+          this.undeliveredOtherWorks.clear()
+          this.deliveredInCurrentTurn = true
+        }
         if (resolvedToolCallId !== undefined && isTrackedBackgroundSubagent) {
           if (this.wakeTurnOpen || wakeDeliveryBatch) {
             // Wake turn delivery: mark this subagent delivered so its
@@ -1679,6 +1909,7 @@ export class FrameTranslator {
       // here). A wake Turn without upserts must not clear — its markers are
       // what keep the prompt open for the subagent still owed a delivery.
       this.undeliveredSubagentKeys.clear()
+      this.undeliveredOtherWorks.clear()
     }
 
     return this.result(updates, {

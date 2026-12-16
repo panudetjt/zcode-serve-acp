@@ -507,16 +507,16 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         yield* log.debug("[acp] foreground wake turn already active — keeping prompt open")
         return true
       }
-      if (bridge.translator.hasRunningBackgroundSubagents()) {
+      if (bridge.translator.hasRunningBackgroundWork()) {
         active.value.awaitingSubagents = true
         yield* clearQuiet(bridge)
-        yield* log.debug("[acp] turn completed with background subagent(s) still running — holding prompt open")
+        yield* log.debug("[acp] turn completed with background work still running — holding prompt open")
         return true
       }
-      if (bridge.translator.hasUndeliveredBackgroundSubagentResult()) {
+      if (bridge.translator.hasUndeliveredBackgroundResult()) {
         active.value.awaitingSubagents = true
         yield* clearQuiet(bridge)
-        yield* log.debug("[acp] turn completed with undelivered background subagent result — awaiting wake turn")
+        yield* log.debug("[acp] turn completed with undelivered background result — awaiting wake turn")
         yield* armSubagentWakeGrace(bridge)
         return true
       }
@@ -721,8 +721,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             Effect.gen(function* () {
               if (
                 bridge.translator.hasForegroundTurn() ||
-                bridge.translator.hasRunningBackgroundSubagents() ||
-                bridge.translator.hasUndeliveredBackgroundSubagentResult()
+                bridge.translator.hasRunningBackgroundWork() ||
+                bridge.translator.hasUndeliveredBackgroundResult()
               ) {
                 return
               }
@@ -750,7 +750,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         Effect.flatMap(() =>
           Effect.gen(function* () {
             yield* Ref.set(bridge.quietFiber, Option.none())
-            if (bridge.translator.hasRunningBackgroundSubagents() || bridge.translator.hasForegroundTurn()) {
+            if (bridge.translator.hasRunningBackgroundWork() || bridge.translator.hasForegroundTurn()) {
               return
             }
             yield* endTurn(bridge, "end_turn")
@@ -803,7 +803,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
           if (
             turnNow.value.awaitingSubagents &&
-            !bridge.translator.hasRunningBackgroundSubagents() &&
+            !bridge.translator.hasRunningBackgroundWork() &&
             !bridge.translator.hasForegroundTurn()
           ) {
             yield* armSubagentWakeGrace(bridge)
@@ -1077,7 +1077,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             yield* clearQuiet(bridge)
             return
           }
-          if (!bridge.translator.hasRunningBackgroundSubagents()) {
+          if (!bridge.translator.hasRunningBackgroundWork()) {
             yield* armSubagentWakeGrace(bridge)
             return
           }
@@ -1089,10 +1089,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           return
         }
         if (result.assistantSettled) {
-          if (
-            bridge.translator.hasRunningBackgroundSubagents() ||
-            bridge.translator.hasUndeliveredBackgroundSubagentResult()
-          ) {
+          if (bridge.translator.hasRunningBackgroundWork() || bridge.translator.hasUndeliveredBackgroundResult()) {
             yield* clearQuiet(bridge)
             return
           }

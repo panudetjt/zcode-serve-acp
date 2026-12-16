@@ -1975,18 +1975,48 @@ describe("AcpServer Effect handler", () => {
     await run(testServer.handle("session/cancel", { sessionId: "bg-edge-sess" }))
     expect(((await run(Fiber.join(cancelFiber))) as { stopReason: string }).stopReason).toBe("cancelled")
 
-    // 4. Background bash work (e.g. dev server) does NOT hold session/prompt open
+    // 4. Background bash work (e.g. yarn check:coverage) holds session/prompt open until it finishes and reports back
     const bashFiber = await runPrompt({
       sessionId: "bg-edge-sess",
-      prompt: [{ type: "text", text: "dev server" }]
+      prompt: [{ type: "text", text: "run coverage" }]
     })
     await sendFrame([
       { op: "row.appended", row: { rowId: 30, kind: "turnHeader", state: "running" } },
       {
         op: "state.updated",
-        patch: { backgroundWorks: [{ workId: "bash_srv", kind: "bash", title: "bun dev", status: "running" }] }
+        patch: {
+          backgroundWorks: [{ workId: "bash_cov", kind: "bash", title: "yarn check:coverage", status: "running" }]
+        }
       },
       { op: "row.upserted", row: { rowId: 30, kind: "turnHeader", state: "completedSuccess" } }
+    ])
+    // Still running in daemon: prompt must stay open so idle session/close does not kill it
+    await adjust(100)
+    expect(bashFiber.pollUnsafe()).toBeUndefined()
+
+    // Background bash finishes -> resultPending -> wake turn delivers result and closes cleanly
+    await sendFrame([
+      {
+        op: "state.updated",
+        patch: {
+          backgroundWorks: [{ workId: "bash_cov", kind: "bash", title: "yarn check:coverage", status: "resultPending" }]
+        }
+      }
+    ])
+    await sendFrame([
+      { op: "row.appended", row: { rowId: 31, kind: "turnHeader", state: "running" } },
+      {
+        op: "row.appended",
+        row: {
+          rowId: 32,
+          kind: "userInput",
+          origin: "backgroundResult",
+          originMeta: { backgroundSource: "bash", workId: "bash_cov" },
+          text: "<task-notification>coverage passed</task-notification>"
+        }
+      },
+      { op: "row.appended", row: { rowId: 33, kind: "assistantText", text: "Coverage passed!", state: "complete" } },
+      { op: "row.upserted", row: { rowId: 31, kind: "turnHeader", state: "completedSuccess" } }
     ])
     expect(((await run(Fiber.join(bashFiber))) as { stopReason: string }).stopReason).toBe("end_turn")
 
@@ -3563,5 +3593,123 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     } finally {
       fsSync.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+
+  test("session/load snapshot prevents row.upserted on historical assistant rows from repeating in the next turn", async () => {
+    const notifications: Array<{ method: string; params: unknown }> = []
+    let onFrame: ((payload: unknown) => Effect.Effect<void>) | undefined
+
+    const mockSessions: ServeSessionFactory["Service"] = {
+      create: (_cwd, handlers) =>
+        Effect.sync(() => {
+          onFrame = (payload) => handlers.onConversationFrame(payload).pipe(Effect.ignore)
+          return {
+            ...mockSessionInstance,
+            resumeSession: (sessionId) =>
+              Effect.gen(function* () {
+                if (onFrame) {
+                  yield* onFrame({
+                    payload: {
+                      kind: "snapshot",
+                      snapshot: {
+                        control: { phase: "completedSuccess", activeWorks: [] },
+                        rows: {
+                          window: [
+                            {
+                              rowId: 500,
+                              turnId: "t27",
+                              kind: "turnHeader",
+                              sourceCommandId: "cmd-27",
+                              state: "completedSuccess"
+                            },
+                            {
+                              rowId: 501,
+                              turnId: "t27",
+                              kind: "assistantText",
+                              text: "สถานะตอนนี้: yarn test:changed ผ่านแล้ว",
+                              state: "complete",
+                              actions: { canRetry: true, canFork: true }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  })
+                }
+                return { daemonSessionId: sessionId, models: [], skills: [], raw: {} }
+              }),
+            sendPrompt: () => Effect.succeed({ inputId: "cmd-28" }),
+            getDaemonSessionId: Effect.succeed("sess_load_dedup")
+          }
+        })
+    }
+
+    const server = AcpServer.make({
+      sessions: mockSessions,
+      log: mockLog,
+      emitNotification: (method, params) =>
+        Effect.sync(() => {
+          notifications.push({ method, params })
+        }),
+      clientRequest: () => Effect.succeed({}),
+      fallbackModels: Effect.succeed([{ providerId: "zhipu", modelId: "glm-5", name: "GLM-5" }]),
+      turnTimeoutMs: 5_000
+    })
+
+    await Effect.runPromise(server.handle("initialize", { protocolVersion: 2 }))
+    await Effect.runPromise(server.handle("session/load", { cwd: "/tmp/proj", sessionId: "sess_load_dedup" }))
+
+    notifications.length = 0
+    const promptFiber = Effect.runFork(
+      server.handle("session/prompt", {
+        sessionId: "sess_load_dedup",
+        prompt: [{ type: "text", text: "เสร็จยัง?" }]
+      })
+    )
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Daemon starts turn 28 and emits row.upserted for row 501 (clearing canRetry) before turn 28 outputs anything
+    await Effect.runPromise(
+      onFrame!({
+        payload: {
+          kind: "deltas",
+          deltas: [
+            {
+              op: "row.appended",
+              row: { rowId: 502, turnId: "t28", kind: "turnHeader", sourceCommandId: "cmd-28", state: "running" }
+            },
+            {
+              op: "row.upserted",
+              row: {
+                rowId: 501,
+                turnId: "t27",
+                kind: "assistantText",
+                text: "สถานะตอนนี้: yarn test:changed ผ่านแล้ว",
+                state: "complete",
+                actions: { canFork: true }
+              }
+            },
+            {
+              op: "row.appended",
+              row: { rowId: 503, turnId: "t28", kind: "reasoning", text: "Checking...", state: "complete" }
+            },
+            {
+              op: "row.appended",
+              row: { rowId: 504, turnId: "t28", kind: "assistantText", text: "ยังครับ", state: "complete" }
+            },
+            { op: "row.upserted", row: { rowId: 502, turnId: "t28", kind: "turnHeader", state: "completedSuccess" } }
+          ]
+        }
+      })
+    )
+
+    const result = (await Effect.runPromise(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+
+    const assistantTexts = notifications
+      .map((n) => (n.params as { update?: { sessionUpdate?: string; content?: { text?: string } } }).update)
+      .filter((u) => u?.sessionUpdate === "agent_message_chunk")
+      .map((u) => u?.content?.text)
+    expect(assistantTexts).toEqual(["ยังครับ"])
   })
 })
