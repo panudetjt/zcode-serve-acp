@@ -14,7 +14,8 @@ export type JsonRpcId = typeof JsonRpcId.Type
 
 export const JsonRpcErrorObject = Schema.Struct({
   code: Schema.Finite,
-  message: Schema.String
+  message: Schema.String,
+  data: Schema.optional(Schema.Unknown)
 })
 export type JsonRpcErrorObject = typeof JsonRpcErrorObject.Type
 
@@ -100,10 +101,8 @@ export const parseLine = (line: string): Effect.Effect<ParseOutcome, DecodeError
     return { _tag: "Ignored" }
   })
 
-export const errorPayload = (message: string, code = -32603): JsonRpcErrorObject => ({
-  code,
-  message
-})
+export const errorPayload = (message: string, code = -32603, data?: unknown): JsonRpcErrorObject =>
+  data !== undefined ? { code, message, data } : { code, message }
 
 /** serialize one outbound message to a wire line. */
 export const encodeLine = (message: unknown): string => `${JSON.stringify(message)}\n`
