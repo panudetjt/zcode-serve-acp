@@ -3257,7 +3257,12 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
 
     await h.sendFrame([{ op: "row.appended", row: { rowId: 21, kind: "turnHeader", state: "running" } }])
     await h.run(h.requireHandlers().onLifecycle({ state: "faulted", error: "wake crash" }))
-    expect(rawUpdates(h).at(-1)).toEqual({ sessionUpdate: "state_update", state: "idle", stopReason: "error" })
+    expect(rawUpdates(h).at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "error",
+      error: { code: -32603, message: "Daemon error: wake crash" }
+    })
 
     await h.sendFrame([{ op: "row.appended", row: { rowId: 22, kind: "turnHeader", state: "running" } }])
     await h.run(h.requireHandlers().onLifecycle({ state: "unloaded" }))
@@ -3298,7 +3303,8 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     expect(rawUpdates(hFault).at(-1)).toEqual({
       sessionUpdate: "state_update",
       state: "idle",
-      stopReason: "error"
+      stopReason: "error",
+      error: { code: -32603, message: "Daemon error: boom" }
     })
 
     // 3. initialGuard timeout -> error
@@ -3314,8 +3320,95 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     expect(rawUpdates(hTimeout).at(-1)).toEqual({
       sessionUpdate: "state_update",
       state: "idle",
-      stopReason: "error"
+      stopReason: "error",
+      error: { code: -32603, message: "Turn timed out: no response received from daemon within 500ms" }
     })
+
+    // 4. daemon turn failure (e.g. quota / rate limit) -> error carries exact message + structured data
+    const futureReset = new Date(Date.now() + 2 * 60 * 60 * 1000)
+    futureReset.setUTCMilliseconds(0)
+    const futureResetIso = futureReset.toISOString()
+    const cst = new Date(futureReset.getTime() + 8 * 60 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ")
+    const quotaMessage = `[1308][Usage limit reached for 5 hour. Your limit will reset at ${cst}]`
+    const hQuota = makeSubagentHarness()
+    await hQuota.run(hQuota.testServer.handle("initialize", { protocolVersion: 2 }))
+    const s4 = (await hQuota.run(hQuota.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+    const quotaFiber = await hQuota.runPrompt({ sessionId: s4.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await hQuota.sendFrame([
+      {
+        op: "state.updated",
+        patch: {
+          control: {
+            phase: "error",
+            lastError: {
+              message: quotaMessage,
+              code: "model_rate_limited",
+              attribution: {
+                reason: "rate_limited",
+                statusCode: 429,
+                providerErrorCode: "1308",
+                retryable: false
+              }
+            }
+          }
+        }
+      }
+    ])
+    const quotaExit = await hQuota.run(Fiber.await(quotaFiber))
+    expect(quotaExit._tag).toBe("Failure")
+    expect(rawUpdates(hQuota).at(-1)).toEqual({
+      sessionUpdate: "state_update",
+      state: "idle",
+      stopReason: "error",
+      error: {
+        code: -32603,
+        message: quotaMessage,
+        data: {
+          class: "usage_limit",
+          code: "model_rate_limited",
+          reason: "rate_limited",
+          statusCode: 429,
+          providerErrorCode: "1308",
+          retryable: false,
+          resetAt: futureResetIso
+        }
+      }
+    })
+
+    // 5. foreign turn failure -> idle error carries exact message
+    const beforeForeign = rawUpdates(hQuota).length
+    await hQuota.sendFrame([{ op: "row.appended", row: { rowId: 30, kind: "turnHeader", state: "running" } }])
+    await hQuota.sendFrame([
+      {
+        op: "row.upserted",
+        row: {
+          rowId: 30,
+          kind: "turnHeader",
+          state: "failed",
+          error: { message: quotaMessage, code: "1308" }
+        }
+      }
+    ])
+    const foreignUpdates = rawUpdates(hQuota).slice(beforeForeign)
+    expect(foreignUpdates).toEqual([
+      { sessionUpdate: "state_update", state: "running" },
+      {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "error",
+        error: {
+          code: -32603,
+          message: quotaMessage,
+          data: {
+            class: "usage_limit",
+            code: "1308",
+            resetAt: futureResetIso
+          }
+        }
+      }
+    ])
   })
 
   test("v1 client receives no user_message or state_update across prompt lifecycle", async () => {

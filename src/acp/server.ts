@@ -23,6 +23,7 @@ import type { DeadStreamCut, DeadStreamProbe } from "../serve/deadstream.ts"
 import { envDump, envWsl, envWslDistro } from "../config.ts"
 import { ServeSessionFactory, type AvailableModel, type PromptAttachment, type ServeSession } from "../serve/session.ts"
 import { AcpMethodError, ClientRequestError, renderError, tolerate } from "../errors.ts"
+import { errorPayload, type JsonRpcErrorObject } from "../jsonrpc.ts"
 import { Log } from "../log.ts"
 import { fallbackModels, modelsToAcp } from "../models.ts"
 import {
@@ -52,7 +53,14 @@ import {
   mapPermissionOptions,
   readPermissionServerRequest
 } from "./interactions.ts"
-import { FrameTranslator, type AcpUpdate, type PendingInteraction, type TurnUsage } from "../translate/translator.ts"
+import {
+  extractTurnErrorData,
+  FrameTranslator,
+  type AcpUpdate,
+  type PendingInteraction,
+  type TurnErrorData,
+  type TurnUsage
+} from "../translate/translator.ts"
 import { SubagentCardThrottle } from "./card-throttle.ts"
 
 interface BridgeSession {
@@ -403,7 +411,11 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     })
   }
 
-  const emitIdleStateUpdate = (bridge: BridgeSession, stopReason: string): Effect.Effect<void> => {
+  const emitIdleStateUpdate = (
+    bridge: BridgeSession,
+    stopReason: string,
+    error?: JsonRpcErrorObject
+  ): Effect.Effect<void> => {
     if (clientCaps.protocolVersion !== 2) return Effect.void
     return emitUpdateSafe(
       bridge,
@@ -411,7 +423,8 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         sessionUpdate: "state_update",
         state: "idle",
         stopReason,
-        ...(bridge.lastUsage !== undefined ? { usage: bridge.lastUsage } : {})
+        ...(bridge.lastUsage !== undefined ? { usage: bridge.lastUsage } : {}),
+        ...(error !== undefined ? { error } : {})
       },
       "state_update(idle)"
     )
@@ -429,7 +442,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       Deferred.doneUnsafe(state.deferred, Effect.succeed(stopReason))
     })
 
-  const failTurn = (bridge: BridgeSession, message: string): Effect.Effect<void> =>
+  const failTurn = (bridge: BridgeSession, message: string, errorData?: TurnErrorData): Effect.Effect<void> =>
     Effect.gen(function* () {
       const taken = yield* takeTurn(bridge)
       if (Option.isNone(taken)) return
@@ -437,7 +450,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* stopFibers(state, bridge)
       bridge.pendingSummaryText = undefined
       yield* flushDeferredSafe(bridge, "failTurn")
-      yield* emitIdleStateUpdate(bridge, "error")
+      yield* emitIdleStateUpdate(bridge, "error", errorPayload(message, -32603, errorData))
       yield* log.debug(`[acp] failTurn: ${message}`)
       Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method: "session/prompt", message })))
     })
@@ -1038,7 +1051,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
               : result.turnCancelled === true
                 ? "cancelled"
                 : "end_turn"
-            yield* emitIdleStateUpdate(bridge, foreignStopReason)
+            const foreignError = result.turnFailed
+              ? errorPayload(result.errorMessage ?? "Turn execution failed in daemon", -32603, result.errorData)
+              : undefined
+            yield* emitIdleStateUpdate(bridge, foreignStopReason, foreignError)
           }
         }
         if (result.turnFailed) {
@@ -1058,7 +1074,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             yield* Effect.forkDetach(recoverAndRetry(bridge, active.value, msg))
             return
           }
-          yield* failTurn(bridge, msg)
+          yield* failTurn(bridge, msg, result.errorData)
           return
         }
         if (result.turnCancelled === true) {
@@ -1158,9 +1174,13 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
         const hasTurn = Option.isSome(yield* Ref.get(bridge.turn))
         const p = payload as { state?: string; lastError?: { message?: string; code?: string } | null; error?: string }
         if (p.state === "faulted" || p.lastError) {
-          if (!hasTurn && wasForeign) yield* emitIdleStateUpdate(bridge, "error")
           const msg = p.lastError?.message || p.error || "daemon session faulted"
-          yield* failTurn(bridge, `Daemon error: ${msg}`)
+          const fullMsg = `Daemon error: ${msg}`
+          const errorData = extractTurnErrorData(p.lastError, msg)
+          if (!hasTurn && wasForeign) {
+            yield* emitIdleStateUpdate(bridge, "error", errorPayload(fullMsg, -32603, errorData))
+          }
+          yield* failTurn(bridge, fullMsg, errorData)
           return
         }
         if (p.state === "ready") {
@@ -1657,17 +1677,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
                 // quiet fiber was never armed, so there is nothing else to stop.
                 const taken = yield* takeTurn(bridge)
                 if (Option.isSome(taken)) {
-                  yield* emitIdleStateUpdate(bridge, "error")
+                  const message = `Turn timed out: no response received from daemon within ${turnTimeoutMs}ms`
+                  yield* emitIdleStateUpdate(bridge, "error", errorPayload(message))
                   yield* log.debug(`[acp] turn failed: no daemon response within ${turnTimeoutMs}ms`)
-                  Deferred.doneUnsafe(
-                    state.deferred,
-                    Effect.fail(
-                      new AcpMethodError({
-                        method,
-                        message: `Turn timed out: no response received from daemon within ${turnTimeoutMs}ms`
-                      })
-                    )
-                  )
+                  Deferred.doneUnsafe(state.deferred, Effect.fail(new AcpMethodError({ method, message })))
                 }
               }
             })

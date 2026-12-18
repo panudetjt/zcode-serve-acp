@@ -115,6 +115,23 @@ export interface PendingInteraction {
   }
 }
 
+/**
+ * Structured error metadata extracted from a daemon turn/lifecycle error,
+ * forwarded as `state_update(idle).error.data` for ACP v2 clients (e.g.
+ * upstream T3 Code usage-limit classification and auto-resume scheduling).
+ */
+export interface TurnErrorData {
+  class?: "usage_limit"
+  code?: string
+  type?: string
+  reason?: string
+  statusCode?: number
+  providerErrorCode?: string
+  retryable?: boolean
+  /** ISO-8601 UTC timestamp parsed from a quota error message when plausible. */
+  resetAt?: string
+}
+
 export interface FoldResult {
   updates: AcpUpdate[]
   turnComplete: boolean
@@ -123,6 +140,7 @@ export interface FoldResult {
   turnFailed: boolean
   turnCancelled?: boolean
   errorMessage?: string
+  errorData?: TurnErrorData
   usage?: TurnUsage
   pendingInteractions?: PendingInteraction[]
   /** Child session ids newly seen on subagent rows — the caller subscribes `conversation/<id>`. */
@@ -217,6 +235,91 @@ function unwrapEnvelope(payload: unknown): DeltaEnvelope | undefined {
   const innerKind = str(inner, "kind")
   const deltas = innerKind === "deltas" ? (arr(inner, "deltas") ?? []) : []
   return { deltas, snapshot, rawError }
+}
+
+/**
+ * Quota provider business codes from ZCode source
+ * `apps/zcode-cli/packages/adapters/src/model/workflow-model-failure-policy.ts`
+ * (`WORKFLOW_QUOTA_PROVIDER_CODES`).
+ */
+const QUOTA_PROVIDER_CODES: ReadonlySet<string> = new Set([
+  "1005",
+  "1308",
+  "1310",
+  "1313",
+  "1316",
+  "1317",
+  "1318",
+  "1319",
+  "1320",
+  "1321",
+  "2056",
+  "20097",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+  "exceeded_current_quota_error"
+])
+
+// Provenance: ZCode `workflow-model-failure-policy.ts` (lines 187-223).
+// BigModel/z.ai reset timestamps omit a timezone and are Beijing time (UTC+8);
+// confirmed live against request ID prefix `20261219052813` at 2026-12-18T21:28:14Z.
+const QUOTA_RESET_PAST_TOLERANCE_MS = 24 * 60 * 60 * 1000
+const QUOTA_RESET_MAX_AHEAD_MS = 35 * 24 * 60 * 60 * 1000
+const QUOTA_RESET_WORD_PATTERN = /重置|reset/iu
+const QUOTA_RESET_TIME_PATTERN = /(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/u
+const QUOTA_RESET_TIME_UTC_OFFSET = "+08:00"
+
+/** Parse a ZCode/BigModel quota reset timestamp as ISO-8601 UTC when plausible. */
+export const parseQuotaResetAt = (message: string, nowMs = Date.now()): string | undefined => {
+  if (!QUOTA_RESET_WORD_PATTERN.test(message)) return undefined
+  const match = QUOTA_RESET_TIME_PATTERN.exec(message)
+  if (match === null) return undefined
+  const at = Date.parse(`${match[1]}T${match[2]}${QUOTA_RESET_TIME_UTC_OFFSET}`)
+  if (!Number.isFinite(at)) return undefined
+  if (at < nowMs - QUOTA_RESET_PAST_TOLERANCE_MS || at > nowMs + QUOTA_RESET_MAX_AHEAD_MS) return undefined
+  return new Date(at).toISOString()
+}
+
+/**
+ * Extract safe, structured metadata from a daemon error object (e.g.
+ * `control.lastError` or `row.error`). Returns `undefined` when no structured
+ * fields are present, keeping non-structured failures wire-identical.
+ */
+export const extractTurnErrorData = (raw: unknown, message?: string, nowMs = Date.now()): TurnErrorData | undefined => {
+  const r = rec(raw)
+  if (r === undefined) return undefined
+  const attr = recAt(r, "attribution")
+  const code = str(r, "code")
+  const type = str(r, "type")
+  const reason = str(attr, "reason")
+  const statusCode = num(attr, "statusCode")
+  const providerErrorCode = str(attr, "providerErrorCode") ?? str(attr, "providerCode")
+  const retryable = bool(attr, "retryable")
+
+  const isQuotaCode =
+    (providerErrorCode !== undefined && QUOTA_PROVIDER_CODES.has(providerErrorCode)) ||
+    (code !== undefined && QUOTA_PROVIDER_CODES.has(code))
+  const isTerminalRateLimit = (code === "model_rate_limited" || reason === "rate_limited") && retryable !== true
+  const isUsageLimit = isQuotaCode || isTerminalRateLimit
+
+  const effectiveMessage = message ?? str(r, "message")
+  const resetAt =
+    isUsageLimit && effectiveMessage !== undefined ? parseQuotaResetAt(effectiveMessage, nowMs) : undefined
+
+  const data: TurnErrorData = {
+    ...(isUsageLimit ? { class: "usage_limit" as const } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(type !== undefined ? { type } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(providerErrorCode !== undefined ? { providerErrorCode } : {}),
+    ...(retryable !== undefined ? { retryable } : {}),
+    ...(resetAt !== undefined ? { resetAt } : {})
+  }
+  return Object.keys(data).length > 0 ? data : undefined
 }
 
 const readErrorMessage = (raw: unknown): string => {
@@ -443,7 +546,14 @@ export class FrameTranslator {
     row: Row,
     updates: AcpUpdate[],
     sawUserInput: boolean
-  ): { running: boolean; complete: boolean; failed: boolean; cancelled: boolean; errorMessage?: string } {
+  ): {
+    running: boolean
+    complete: boolean
+    failed: boolean
+    cancelled: boolean
+    errorMessage?: string
+    errorData?: TurnErrorData
+  } {
     const state = (str(row.raw, "state") ?? "").toLowerCase()
     this.turnHeaderState = state
     if (state.includes("fail") || state.includes("error")) {
@@ -452,12 +562,16 @@ export class FrameTranslator {
       this.turnPhase = undefined
       this.pendingInteractionsCount = 0
       this.completeForegroundTurn()
+      const err = recAt(row.raw, "error")
+      const errorMessage = str(err, "message") ?? "Turn execution failed"
+      const errorData = extractTurnErrorData(err, errorMessage)
       return {
         running: false,
         complete: true,
         failed: true,
         cancelled: false,
-        errorMessage: str(recAt(row.raw, "error"), "message") ?? "Turn execution failed"
+        errorMessage,
+        ...(errorData !== undefined ? { errorData } : {})
       }
     }
     if (state.includes("interrupt") || state.includes("cancel")) {
@@ -1036,6 +1150,7 @@ export class FrameTranslator {
     let turnFailed = false
     let turnCancelled = false
     let errorMessage: string | undefined
+    let errorData: TurnErrorData | undefined
     let usage: TurnUsage | undefined
     const updates: AcpUpdate[] = []
     const pendingInteractions: PendingInteraction[] = []
@@ -1049,6 +1164,7 @@ export class FrameTranslator {
       turnFailed = false
       turnCancelled = false
       errorMessage = undefined
+      errorData = undefined
     }
 
     const envelope = unwrapEnvelope(payload)
@@ -1057,6 +1173,7 @@ export class FrameTranslator {
         turnComplete = true
         turnFailed = true
         errorMessage = readErrorMessage(envelope.rawError)
+        errorData = extractTurnErrorData(envelope.rawError, errorMessage)
       }
       const snapshotPending = arr(envelope.snapshot, "pendingInteractions")
       if (snapshotPending !== undefined) {
@@ -1110,6 +1227,7 @@ export class FrameTranslator {
           if (outcome.failed) {
             turnFailed = true
             errorMessage = outcome.errorMessage
+            errorData = outcome.errorData
           }
           if (outcome.cancelled) turnCancelled = true
         }
@@ -1185,6 +1303,7 @@ export class FrameTranslator {
           turnComplete = true
           turnFailed = true
           errorMessage = str(snapLastError, "message") ?? `Daemon error: ${str(snapLastError, "code") ?? "?"}`
+          errorData = extractTurnErrorData(snapLastError, errorMessage)
         } else if (
           (snapPhase === "completedSuccess" ||
             snapPhase === "completedInterrupted" ||
@@ -1329,6 +1448,7 @@ export class FrameTranslator {
           this.pendingInteractionsCount = 0
           this.completeForegroundTurn()
           errorMessage = str(lastError, "message") ?? `Daemon error: ${str(lastError, "code") ?? "?"}`
+          errorData = extractTurnErrorData(lastError, errorMessage)
         }
 
         const activeWorks = control?.["activeWorks"]
@@ -1378,9 +1498,9 @@ export class FrameTranslator {
             this.activeWorksCount = 0
             this.pendingInteractionsCount = 0
             this.completeForegroundTurn()
-            errorMessage =
-              (control !== undefined ? str(recAt(control, "lastError"), "message") : undefined) ??
-              "Turn execution failed in daemon"
+            const phaseLastError = control !== undefined ? recAt(control, "lastError") : undefined
+            errorMessage = str(phaseLastError, "message") ?? "Turn execution failed in daemon"
+            errorData = extractTurnErrorData(phaseLastError, errorMessage) ?? errorData
           } else if (phase === "running" || phase === "prewarming") {
             supersedeTerminalFlags()
             const wasActive = this.foregroundTurnActive
@@ -1523,6 +1643,7 @@ export class FrameTranslator {
           if (outcome.failed) {
             turnFailed = true
             errorMessage = outcome.errorMessage
+            errorData = outcome.errorData
           }
           if (outcome.cancelled) turnCancelled = true
         }
@@ -1657,7 +1778,9 @@ export class FrameTranslator {
             this.flushPendingThought(updates)
             turnComplete = true
             turnFailed = true
-            errorMessage = str(recAt(row.raw, "error"), "message") ?? "Assistant generation failed"
+            const err = recAt(row.raw, "error")
+            errorMessage = str(err, "message") ?? "Assistant generation failed"
+            errorData = extractTurnErrorData(err, errorMessage)
           } else if (state.includes("complete") && isAssistant) {
             assistantSettled = true
             // The step's text is done — let any mid-text thinking surface now.
@@ -1671,8 +1794,9 @@ export class FrameTranslator {
       if (kind.toLowerCase().includes("error") || kind.toLowerCase().includes("fail")) {
         turnComplete = true
         turnFailed = true
-        errorMessage =
-          str(recAt(row.raw, "error"), "message") ?? str(row.raw, "message") ?? str(row.raw, "text") ?? "Turn error"
+        const err = recAt(row.raw, "error")
+        errorMessage = str(err, "message") ?? str(row.raw, "message") ?? str(row.raw, "text") ?? "Turn error"
+        errorData = extractTurnErrorData(err, errorMessage)
         continue
       }
 
@@ -2047,6 +2171,7 @@ export class FrameTranslator {
       turnFailed,
       turnCancelled,
       errorMessage,
+      errorData,
       usage,
       pendingInteractions,
       newChildren,
@@ -2062,6 +2187,7 @@ export class FrameTranslator {
       turnFailed: boolean
       turnCancelled: boolean
       errorMessage?: string
+      errorData?: TurnErrorData
       usage?: TurnUsage
       pendingInteractions: PendingInteraction[]
       newChildren?: string[]
@@ -2076,6 +2202,7 @@ export class FrameTranslator {
       turnFailed: parts.turnFailed,
       turnCancelled: parts.turnCancelled,
       ...(parts.errorMessage !== undefined ? { errorMessage: parts.errorMessage } : {}),
+      ...(parts.errorData !== undefined ? { errorData: parts.errorData } : {}),
       ...(parts.usage !== undefined ? { usage: parts.usage } : {}),
       ...(parts.pendingInteractions.length > 0 ? { pendingInteractions: parts.pendingInteractions } : {}),
       ...((parts.newChildren?.length ?? 0) > 0 ? { newChildren: parts.newChildren } : {}),

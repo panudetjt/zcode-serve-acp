@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test"
-import { FrameTranslator, classifyRowKind } from "../src/translate/translator.ts"
+import {
+  extractTurnErrorData,
+  FrameTranslator,
+  classifyRowKind,
+  parseQuotaResetAt
+} from "../src/translate/translator.ts"
 
 describe("FrameTranslator", () => {
   it("translates streaming assistant text and settlement", () => {
@@ -3916,5 +3921,73 @@ describe("FrameTranslator child-session drill-down (subagent cards)", () => {
       expect(t.hasRunningBackgroundWork()).toBe(false)
       expect(t.hasRunningBackgroundSubagents()).toBe(false)
     })
+  })
+})
+
+describe("parseQuotaResetAt & extractTurnErrorData", () => {
+  const nowMs = Date.parse("2026-12-18T21:28:14.113Z")
+
+  it("parses English and Chinese BigModel/z.ai quota reset timestamps as UTC+8", () => {
+    expect(
+      parseQuotaResetAt(
+        "[1308][Usage limit reached for 5 hour. Your limit will reset at 2026-12-19 07:24:23][20261219052813]",
+        nowMs
+      )
+    ).toBe("2026-12-18T23:24:23.000Z")
+    expect(parseQuotaResetAt("[1308][您的限额将在 2026-12-19 07:24:23 重置。]", nowMs)).toBe("2026-12-18T23:24:23.000Z")
+  })
+
+  it("ignores timestamps without reset keywords or outside the plausibility window", () => {
+    expect(parseQuotaResetAt("server log at 2026-12-19 07:24:23", nowMs)).toBeUndefined()
+    expect(parseQuotaResetAt("reset at 2026-12-10 00:00:00", nowMs)).toBeUndefined()
+    expect(parseQuotaResetAt("reset at 2027-03-01 00:00:00", nowMs)).toBeUndefined()
+  })
+
+  it("classifies terminal quota errors as usage_limit while leaving retryable rate limits unclassified", () => {
+    expect(
+      extractTurnErrorData(
+        {
+          type: "AiSdkModelAdapterError",
+          code: "model_rate_limited",
+          message: "[1308][Usage limit reached for 5 hour. Your limit will reset at 2026-12-19 07:24:23]",
+          attribution: {
+            reason: "rate_limited",
+            statusCode: 429,
+            providerErrorCode: "1308",
+            retryable: false
+          }
+        },
+        undefined,
+        nowMs
+      )
+    ).toEqual({
+      class: "usage_limit",
+      code: "model_rate_limited",
+      type: "AiSdkModelAdapterError",
+      reason: "rate_limited",
+      statusCode: 429,
+      providerErrorCode: "1308",
+      retryable: false,
+      resetAt: "2026-12-18T23:24:23.000Z"
+    })
+
+    expect(
+      extractTurnErrorData(
+        {
+          code: "model_rate_limited",
+          attribution: { reason: "rate_limited", statusCode: 429, retryable: true }
+        },
+        "reset at 2026-12-19 07:24:23",
+        nowMs
+      )
+    ).toEqual({
+      code: "model_rate_limited",
+      reason: "rate_limited",
+      statusCode: 429,
+      retryable: true
+    })
+
+    expect(extractTurnErrorData("plain error string", undefined, nowMs)).toBeUndefined()
+    expect(extractTurnErrorData({ message: "only message" }, undefined, nowMs)).toBeUndefined()
   })
 })
