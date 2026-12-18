@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.9 — 2026-12-19
+
+### Bug Fixes
+- fix(acp): forward error details and quota metadata on idle error updates (936b4a8) — @panudetjt
+
 ## v0.7.8 — 2026-12-16
 
 ### Bug Fixes
