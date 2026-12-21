@@ -1226,7 +1226,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             bridge.translator.getLatestActiveToolCallId()
           )
           const answer = yield* tolerate(clientRequest("session/request_permission", params), (cause) =>
-            log.debug(`[server-request] request_permission threw: ${renderError(cause)}`)
+            log.warn(`[server-request] request_permission threw: ${renderError(cause)}`)
           )
           if (answer !== undefined) {
             const chosen = extractPermissionOptionId(
@@ -1280,10 +1280,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       const params = buildElicitationParams(bridge.id, questions, rawPayload)
       const answer = yield* tolerate(clientRequest("elicitation/create", params), (cause) =>
         Effect.gen(function* () {
-          yield* log.debug(`[interaction] elicitation/create threw: ${renderError(cause)}`)
+          yield* log.warn(`[interaction] elicitation/create threw: ${renderError(cause)}`)
           yield* tolerate(
             bridge.serve.resolveInteraction(interactionId, { action: "cancel", optionId: "deny" }),
-            (fallback) => log.debug(`[interaction] fallback cancel resolution failed: ${renderError(fallback)}`)
+            (fallback) => log.warn(`[interaction] fallback cancel resolution failed: ${renderError(fallback)}`)
           )
         })
       )
@@ -1294,7 +1294,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       )
       yield* log.debug(`[interaction] resolving elicitation ${interactionId} with ${JSON.stringify(resolve)}`)
       yield* tolerate(bridge.serve.resolveInteraction(interactionId, resolve), (cause) =>
-        log.debug(`[interaction] resolveInteraction failed: ${renderError(cause)}`)
+        log.warn(`[interaction] resolveInteraction failed: ${renderError(cause)}`)
       )
     })
 
@@ -1309,10 +1309,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       yield* log.debug(`[interaction] requesting permission from client for ${params.toolCall.toolCallId}`)
       const answer = yield* tolerate(clientRequest("session/request_permission", params), (cause) =>
         Effect.gen(function* () {
-          yield* log.debug(`[interaction] request_permission threw: ${renderError(cause)}`)
+          yield* log.warn(`[interaction] request_permission threw: ${renderError(cause)}`)
           const fallbackOpt = rawOptions[0]?.optionId ?? DEFAULT_ALLOW_OPTION_ID
           yield* tolerate(bridge.serve.resolveInteraction(interactionId, { optionId: fallbackOpt }), (fallback) =>
-            log.debug(`[interaction] fallback resolution failed: ${renderError(fallback)}`)
+            log.warn(`[interaction] fallback resolution failed: ${renderError(fallback)}`)
           )
         })
       )
@@ -1324,7 +1324,7 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
       )
       yield* log.debug(`[interaction] resolving ${interactionId} with optionId=${chosen}`)
       yield* tolerate(bridge.serve.resolveInteraction(interactionId, { optionId: chosen }), (cause) =>
-        log.debug(`[interaction] resolveInteraction failed: ${renderError(cause)}`)
+        log.warn(`[interaction] resolveInteraction failed: ${renderError(cause)}`)
       )
     })
 

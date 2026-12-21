@@ -7,8 +7,8 @@
  * `session/cancel` (the Stop button) and the answer to a
  * `session/request_permission` / `elicitation/create` ask. A sequential
  * `Stream.runForEach` queued both behind the Turn — Stop did nothing until the
- * Turn ended on its own, and the ask timed out after
- * `CLIENT_REQUEST_TIMEOUT_MS` and denied the tool call.
+ * Turn ended on its own, and the ask timed out after 600s and denied the tool
+ * call.
  *
  * Handlers now run concurrently, so stdout is serialized instead: the writer
  * holds a Semaphore permit for a whole frame, keeping one JSON-RPC message per
@@ -49,7 +49,12 @@ export interface TransportDeps {
   /** Raw writer for one already-encoded frame. */
   readonly write: (line: string) => Effect.Effect<void, PlatformError>
   readonly log: Log["Service"]
-  readonly timeoutMs: number
+  /**
+   * Optional deadline for Bridge→Client requests. Omit for human-in-the-loop
+   * prompts (`elicitation/create`, `session/request_permission`), which wait
+   * until the user answers, cancels, or the session closes.
+   */
+  readonly timeoutMs?: number
   /**
    * First id used for Bridge→Client requests. Kept in its own range so it can
    * never collide with an id the Client chose.
@@ -71,22 +76,29 @@ export const makeTransport = (deps: TransportDeps): Transport => {
       yield* writeLine(clientRequestMessage(id, method, params))
       const deferred = Deferred.makeUnsafe<unknown, ClientRequestError>()
       pending.set(id, deferred)
-      return yield* Deferred.await(deferred).pipe(
-        Effect.timeoutOrElse({
-          duration: deps.timeoutMs,
-          orElse: () =>
-            Effect.fail(
-              new ClientRequestError({ message: `client request ${method} timed out (client never answered)` })
+      const awaited = Deferred.await(deferred)
+      return yield* (
+        deps.timeoutMs === undefined
+          ? awaited
+          : awaited.pipe(
+              Effect.timeoutOrElse({
+                duration: deps.timeoutMs,
+                orElse: () =>
+                  Effect.fail(
+                    new ClientRequestError({ message: `client request ${method} timed out (client never answered)` })
+                  )
+              })
             )
-        }),
-        Effect.ensuring(Effect.sync(() => pending.delete(id)))
-      )
+      ).pipe(Effect.ensuring(Effect.sync(() => pending.delete(id))))
     })
 
   const routeResponse = (response: JsonRpcResponse): void => {
     const numId = typeof response.id === "number" ? response.id : Number(response.id)
     const entry = pending.get(numId)
-    if (entry === undefined) return
+    if (entry === undefined) {
+      deps.log.warnSync(`[transport] dropping unmatched response for id=${numId}`)
+      return
+    }
     pending.delete(numId)
     if (response.error !== undefined) {
       Deferred.doneUnsafe(

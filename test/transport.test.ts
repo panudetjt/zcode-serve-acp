@@ -8,7 +8,8 @@
  * message has to wait for the Turn to end.
  */
 import { describe, expect, test } from "bun:test"
-import { Cause, Effect, Queue, Stream } from "effect"
+import { Cause, Effect, Fiber, Queue, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { AcpServer } from "../src/acp/server.ts"
 import { makeTransport, runInboundLoop, type Transport } from "../src/acp/transport.ts"
 import { Log } from "../src/log.ts"
@@ -277,6 +278,67 @@ describe("transport client requests", () => {
         yield* harness.close
       })
     )
+  })
+
+  test("omitting timeoutMs keeps elicitation/create pending until the user answers", async () => {
+    const warnings: string[] = []
+    const frames: Array<Record<string, unknown>> = []
+    const log: Log["Service"] = {
+      debug: () => Effect.void,
+      debugSync: () => {},
+      warn: (...parts) => Effect.sync(() => void warnings.push(parts.map(String).join(" "))),
+      warnSync: (...parts) => void warnings.push(parts.map(String).join(" "))
+    }
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const transport = makeTransport({
+          write: (raw) => Effect.sync(() => void frames.push(JSON.parse(raw) as Record<string, unknown>)),
+          log
+        })
+
+        const fiber = yield* Effect.forkChild(
+          transport.clientRequest("elicitation/create", { sessionId: "s1", mode: "form" })
+        )
+        // Advance far past the old 600s timeout — a human reading a plan must
+        // never be auto-denied while deciding.
+        yield* TestClock.adjust("1 hours")
+        expect(fiber.pollUnsafe()).toBeUndefined()
+        expect(frames).toHaveLength(1)
+        expect(frames[0]?.id).toBe(900_000)
+
+        transport.routeResponse({
+          id: 900_000,
+          result: { action: "accept", content: { q0: "approve" } }
+        })
+        const answer = yield* Fiber.join(fiber)
+        expect(answer).toEqual({ action: "accept", content: { q0: "approve" } })
+        expect(warnings).toEqual([])
+      }).pipe(Effect.provide(TestClock.layer()))
+    )
+  })
+
+  test("a late or unmatched response logs a warning instead of being silently dropped", async () => {
+    const warnings: string[] = []
+    const log: Log["Service"] = {
+      debug: () => Effect.void,
+      debugSync: () => {},
+      warn: (...parts) => Effect.sync(() => void warnings.push(parts.map(String).join(" "))),
+      warnSync: (...parts) => void warnings.push(parts.map(String).join(" "))
+    }
+
+    const transport = makeTransport({
+      write: () => Effect.void,
+      log
+    })
+
+    transport.routeResponse({
+      id: 900_042,
+      result: { action: "accept", content: { q0: "approve" } }
+    })
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain("900042")
   })
 })
 
