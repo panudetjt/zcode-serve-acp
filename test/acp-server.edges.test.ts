@@ -19,6 +19,8 @@ interface CapturedLog {
   warnCalls: string[]
   /** die on a debug message containing this substring (defect-escape test) */
   dieOnDebug?: string
+  /** die on a warn message containing this substring (defect-escape test) */
+  dieOnWarn?: string
 }
 
 const captureLog = (capture: CapturedLog): Log["Service"] => {
@@ -29,14 +31,18 @@ const captureLog = (capture: CapturedLog): Log["Service"] => {
       throw new Error("log exploded")
     }
   }
+  const warnSync = (...parts: readonly unknown[]): void => {
+    const line = parts.map(String).join(" ")
+    capture.warnCalls.push(line)
+    if (capture.dieOnWarn !== undefined && line.includes(capture.dieOnWarn)) {
+      throw new Error("log exploded")
+    }
+  }
   return {
     debugSync,
-    warnSync: (...parts) => capture.warnCalls.push(parts.map(String).join(" ")),
+    warnSync,
     debug: (...parts) => Effect.sync(() => debugSync(...parts)),
-    warn: (...parts) =>
-      Effect.sync(() => {
-        capture.warnCalls.push(parts.map(String).join(" "))
-      })
+    warn: (...parts) => Effect.sync(() => warnSync(...parts))
   }
 }
 
@@ -391,7 +397,7 @@ describe("AcpServer edge branches", () => {
     await wait(30)
     await settleFrame(h1)
     await joinStopReason(fiber1)
-    expect(failingResolve.capture.debugCalls.some((l) => l.includes("fallback cancel resolution failed"))).toBe(true)
+    expect(failingResolve.capture.warnCalls.some((l) => l.includes("fallback cancel resolution failed"))).toBe(true)
 
     // 2. client answered but resolveInteraction itself fails
     const resolveFails = makeFixture({
@@ -421,7 +427,7 @@ describe("AcpServer edge branches", () => {
     await wait(30)
     await settleFrame(h2)
     await joinStopReason(fiber2)
-    expect(resolveFails.capture.debugCalls.some((l) => l.includes("resolveInteraction failed"))).toBe(true)
+    expect(resolveFails.capture.warnCalls.some((l) => l.includes("resolveInteraction failed"))).toBe(true)
   })
 
   test("permission fallbacks: failed fallback option and failed resolution are logged, not thrown", async () => {
@@ -460,7 +466,7 @@ describe("AcpServer edge branches", () => {
     await wait(30)
     await settleFrame(fx1.handlers())
     await joinStopReason(fiber1)
-    expect(fx1.capture.debugCalls.some((l) => l.includes("fallback resolution failed"))).toBe(true)
+    expect(fx1.capture.warnCalls.some((l) => l.includes("fallback resolution failed"))).toBe(true)
 
     // 2. client answered but resolveInteraction fails
     const fx2 = makeFixture({
@@ -475,14 +481,14 @@ describe("AcpServer edge branches", () => {
     await wait(30)
     await settleFrame(fx2.handlers())
     await joinStopReason(fiber2)
-    expect(fx2.capture.debugCalls.some((l) => l.includes("resolveInteraction failed"))).toBe(true)
+    expect(fx2.capture.warnCalls.some((l) => l.includes("resolveInteraction failed"))).toBe(true)
   })
 
   test("a defect escaping an interaction fallback is caught by the fork wrapper and warned", async () => {
     const capture: CapturedLog = {
       debugCalls: [],
       warnCalls: [],
-      dieOnDebug: "elicitation/create threw"
+      dieOnWarn: "elicitation/create threw"
     }
     let handlers: Record<string, (...args: never[]) => unknown> | undefined
     const server = AcpServer.make({

@@ -30,8 +30,6 @@ import { SessionRecovery } from "./serve/recovery.ts"
 import { ServeSessionFactory } from "./serve/session.ts"
 import { BunSqlite } from "./serve/sqlite-bun.ts"
 
-const CLIENT_REQUEST_TIMEOUT_MS = 600_000
-
 const PlatformLayer = Layer.mergeAll(
   Log.layerFromEnv,
   FetchHttpClient.layer,
@@ -50,11 +48,13 @@ const Main = Effect.gen(function* () {
   const deadStreamProbe = yield* DeadStreamProbe
 
   // One serialized writer for every outbound frame, plus the pending map for
-  // client→server requests we send (permission/elicitation asks).
+  // client→server requests we send (permission/elicitation asks). No timeout:
+  // every clientRequest waits on a human (reading a plan or reviewing a tool
+  // call). A 600s deadline silently auto-denied ExitPlanMode (2026-12-21
+  // sess_f5af1d89) and auto-allowed permission prompts.
   const transport = makeTransport({
     write: (line) => Stream.fromIterable([line]).pipe(Stream.run(stdio.stdout())),
-    log,
-    timeoutMs: CLIENT_REQUEST_TIMEOUT_MS
+    log
   })
 
   const acp = AcpServer.make({
