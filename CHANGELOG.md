@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.10 — 2026-12-21
+
+### Bug Fixes
+- fix(acp): remove timeout on human client requests and warn on failures (84bbe82) — @panudetjt
+
 ## v0.7.9 — 2026-12-19
 
 ### Bug Fixes
