@@ -50,6 +50,41 @@ describe("FrameTranslator", () => {
     expect(res2.assistantSettled).toBe(true)
   })
 
+  it("attributes each text chunk to its row's entityId (or rowId fallback)", () => {
+    const translator = new FrameTranslator(() => {})
+    translator.startTurn()
+
+    // Row upsert carries the entityId; the following row.delta inherits it.
+    const first = translator.fold({
+      payload: {
+        kind: "deltas",
+        deltas: [
+          {
+            op: "row.upserted",
+            row: { rowId: 1, kind: "assistantText", entityId: "msg-one", text: "A", state: "streaming" }
+          }
+        ]
+      }
+    })
+    expect(translator.messageIdFor(first.updates[0]!)).toBe("msg-one")
+
+    const appended = translator.fold({
+      payload: { kind: "deltas", deltas: [{ op: "row.delta", rowId: 1, append: "B" }] }
+    })
+    expect(translator.messageIdFor(appended.updates[0]!)).toBe("msg-one")
+
+    // A different row gets a different messageId — rows without entityId fall back to
+    // a stable rowId-derived id.
+    const second = translator.fold({
+      payload: {
+        kind: "deltas",
+        deltas: [{ op: "row.upserted", row: { rowId: 2, kind: "assistantText", text: "C", state: "streaming" } }]
+      }
+    })
+    expect(translator.messageIdFor(second.updates[0]!)).toBe("row-2")
+    expect(translator.messageIdFor(second.updates[0]!)).not.toBe("msg-one")
+  })
+
   it("handles row.delta op for streaming append", () => {
     const translator = new FrameTranslator(() => {})
     const res = translator.fold({

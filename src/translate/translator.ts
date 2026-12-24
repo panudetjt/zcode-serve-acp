@@ -50,6 +50,8 @@ export interface ToolCallContentItem {
 
 export interface AcpUpdate {
   sessionUpdate: string
+  /** ACP message identity — attached at the ACP boundary (`messageIdFor`), not emitted by `fold`. */
+  messageId?: string
   content?: { type: string; text?: string } | ToolCallContentItem[]
   toolCallId?: string
   title?: string
@@ -416,6 +418,10 @@ interface ToolInfo {
 export class FrameTranslator {
   private rowText = new Map<number, string>()
   private rowKind = new Map<number, string>()
+  /** rowId → zcode persistent entity id (`entityId`, e.g. `msg_…`), the ACP message identity. */
+  private rowEntityId = new Map<number, string>()
+  /** chunk update object → ACP messageId (WeakMap so the FoldResult shape stays unchanged). */
+  private chunkMessageIds = new WeakMap<object, string>()
   private rowTool = new Map<number, ToolInfo>()
   private toolOutput = new Map<number, string>()
   private terminalRowStates = new Map<number, string>()
@@ -642,10 +648,47 @@ export class FrameTranslator {
     if (this.pendingThought.size === 0) return
     for (const [rowId, text] of this.pendingThought) {
       if (text.length > 0) {
-        updates.push({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+        this.pushTextChunk(updates, "agent_thought_chunk", text, rowId)
       }
       this.pendingThought.delete(rowId)
     }
+  }
+
+  /** Remember a row's persistent `entityId` (when the frame carries one). */
+  private rememberRowEntity(row: Row): void {
+    const entityId = str(row.raw, "entityId")
+    if (entityId !== undefined && entityId !== "") this.rowEntityId.set(row.rowId, entityId)
+  }
+
+  /** ACP message identity for a row: its `entityId`, else a stable rowId-derived id. */
+  private messageIdForRow(rowId: number): string {
+    return this.rowEntityId.get(rowId) ?? `row-${rowId}`
+  }
+
+  private pushTextChunk(
+    updates: AcpUpdate[],
+    sessionUpdate: "agent_message_chunk" | "agent_thought_chunk",
+    text: string,
+    rowId: number
+  ): void {
+    const update: AcpUpdate = { sessionUpdate, content: { type: "text", text } }
+    this.chunkMessageIds.set(update, this.messageIdForRow(rowId))
+    updates.push(update)
+  }
+
+  /**
+   * The ACP `messageId` a chunk update belongs to (the zcode row's persistent
+   * `entityId`). The ACP boundary attaches it to the emitted `session/update`
+   * notification: ACP v2 requires `messageId` on `agent_message_chunk` /
+   * `agent_thought_chunk`, and T3 splits its reasoning/assistant text stream
+   * whenever the id changes (provider-acp `adapter.ts` `appendText`). Without
+   * it a fresh row — e.g. the new model response after a dead-stream retry —
+   * is concatenated onto the previous reasoning item with no boundary.
+   * Deliberately kept out of the returned updates so the golden-replay
+   * oracle's exact update shape stays unchanged.
+   */
+  messageIdFor(update: object): string | undefined {
+    return this.chunkMessageIds.get(update)
   }
 
   getLatestActiveToolCallId(): string | undefined {
@@ -1188,7 +1231,10 @@ export class FrameTranslator {
       const windowRows: Row[] = []
       for (const item of arr(recAt(envelope.snapshot, "rows"), "window") ?? []) {
         const row = readRow(item)
-        if (row !== undefined) windowRows.push(row)
+        if (row !== undefined) {
+          this.rememberRowEntity(row)
+          windowRows.push(row)
+        }
       }
       if (snapBgWorks !== undefined) {
         this.pruneStaleRunningSubagents(snapBgWorks, arr(recAt(envelope.snapshot, "subagents"), "running"), windowRows)
@@ -1393,6 +1439,7 @@ export class FrameTranslator {
       const row = readRow(recAt(d, "row"))
       if (row !== undefined) {
         this.rowKind.set(row.rowId, row.kind)
+        this.rememberRowEntity(row)
         if (row.kind === "turnHeader") {
           const state = (str(row.raw, "state") ?? "").toLowerCase()
           if (
@@ -1596,10 +1643,12 @@ export class FrameTranslator {
                   this.flushPendingThought(updates)
                   this.assistantStreamRowId = rowId
                 }
-                updates.push({
-                  sessionUpdate: isThought ? "agent_thought_chunk" : "agent_message_chunk",
-                  content: { type: "text", text: appendText }
-                })
+                this.pushTextChunk(
+                  updates,
+                  isThought ? "agent_thought_chunk" : "agent_message_chunk",
+                  appendText,
+                  rowId
+                )
               }
             } else if (path === "summaryText") {
               // summaryText streams as a row path (streamablePathSchema,
@@ -1634,6 +1683,7 @@ export class FrameTranslator {
       const rowId = row.rowId
       const kind = row.kind
       this.rowKind.set(rowId, kind)
+      this.rememberRowEntity(row)
 
       if (kind === "turnHeader") {
         const outcome = this.foldTurnHeader(row, updates, sawUserInput)
@@ -1753,10 +1803,7 @@ export class FrameTranslator {
               this.flushPendingThought(updates)
               this.assistantStreamRowId = rowId
             }
-            updates.push({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: suffix }
-            })
+            this.pushTextChunk(updates, "agent_message_chunk", suffix, rowId)
           } else if (this.assistantStreamRowId !== undefined) {
             // Mid-text reasoning: defer (see the class comment).
             const buffered = (this.pendingThought.get(rowId) ?? "") + suffix
@@ -1765,10 +1812,7 @@ export class FrameTranslator {
               this.flushPendingThought(updates)
             }
           } else {
-            updates.push({
-              sessionUpdate: "agent_thought_chunk",
-              content: { type: "text", text: suffix }
-            })
+            this.pushTextChunk(updates, "agent_thought_chunk", suffix, rowId)
           }
         }
         const state = (str(row.raw, "state") ?? "").toLowerCase()
