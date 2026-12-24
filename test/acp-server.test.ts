@@ -3191,6 +3191,62 @@ describe("AcpServer ACP v2 turn state lifecycle", () => {
     expect(foreignUpdates[2]).toMatchObject({ sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" })
   })
 
+  test("agent chunk updates carry the zcode row entityId as ACP messageId so a new row starts a new segment", async () => {
+    const h = makeSubagentHarness()
+    await h.run(h.testServer.handle("initialize", { protocolVersion: 2 }))
+    const created = (await h.run(h.testServer.handle("session/new", { cwd: "/tmp/p", mcpServers: [] }))) as {
+      sessionId: string
+    }
+
+    const promptFiber = await h.runPrompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "hi" }] })
+    await h.adjust(10)
+
+    // Turn opens with the pre-retry reasoning row.
+    await h.sendFrame([
+      { op: "row.upserted", row: { rowId: 1, kind: "turnHeader", sourceCommandId: "inp-bg", state: "running" } },
+      {
+        op: "row.upserted",
+        row: { rowId: 10, kind: "reasoning", entityId: "msg_pre", text: "pre ", state: "streaming" }
+      }
+    ])
+    // Assistant text streams, then a fresh reasoning row arrives (as a dead-stream
+    // retry does) and is deferred until the turn settles.
+    await h.sendFrame([
+      {
+        op: "row.upserted",
+        row: { rowId: 11, kind: "assistantText", entityId: "msg_ans", text: "answer", state: "streaming" }
+      },
+      {
+        op: "row.upserted",
+        row: { rowId: 20, kind: "reasoning", entityId: "msg_retry", text: "retry reasoning", state: "streaming" }
+      }
+    ])
+    await h.sendFrame([{ op: "row.upserted", row: { rowId: 1, kind: "turnHeader", state: "completedSuccess" } }])
+    const result = (await h.run(Fiber.join(promptFiber))) as { stopReason: string }
+    expect(result.stopReason).toBe("end_turn")
+
+    const chunks = rawUpdates(h).filter(
+      (u) => u.sessionUpdate === "agent_thought_chunk" || u.sessionUpdate === "agent_message_chunk"
+    )
+    expect(chunks).toEqual([
+      {
+        sessionUpdate: "agent_thought_chunk",
+        messageId: "msg_pre",
+        content: { type: "text", text: "pre " }
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg_ans",
+        content: { type: "text", text: "answer" }
+      },
+      {
+        sessionUpdate: "agent_thought_chunk",
+        messageId: "msg_retry",
+        content: { type: "text", text: "retry reasoning" }
+      }
+    ])
+  })
+
   test("v2 holds a multi-tool foreign wake turn in one running -> idle span instead of per-tool micro-turns", async () => {
     const h = makeSubagentHarness()
     await h.run(h.testServer.handle("initialize", { protocolVersion: 2 }))

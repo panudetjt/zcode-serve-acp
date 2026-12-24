@@ -367,7 +367,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             continue
           }
           yield* log.debug(`[child-frame] emit deferred ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
-          yield* emitNotification("session/update", { sessionId: bridge.id, update })
+          yield* emitNotification("session/update", {
+            sessionId: bridge.id,
+            update: withChunkMessageId(bridge, update)
+          })
         }
       }
       if (bridge.pendingSummaryText !== undefined) {
@@ -391,6 +394,24 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
     tolerate(emitNotification("session/update", { sessionId: bridge.id, update }), (cause) =>
       log.debug(`[acp] ${label} emit failed: ${renderError(cause)}`)
     )
+
+  /**
+   * Attach the ACP `messageId` to an agent text chunk from the translator's row
+   * identity (the zcode row's persistent `entityId`). ACP v2 requires
+   * `messageId` on `agent_message_chunk` / `agent_thought_chunk`, and T3 starts
+   * a new reasoning/assistant segment when it changes (provider-acp `adapter.ts`
+   * `appendText`) — so a fresh row, e.g. the new model response after a
+   * dead-stream retry, is not concatenated onto the previous reasoning item.
+   * Updates the translator did not originate (synthesized summaries) pass
+   * through unchanged.
+   */
+  const withChunkMessageId = (bridge: BridgeSession, update: AcpUpdate): AcpUpdate => {
+    if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") {
+      return update
+    }
+    const messageId = bridge.translator.messageIdFor(update)
+    return messageId === undefined ? update : { ...update, messageId }
+  }
 
   const emitRunningStateUpdate = (bridge: BridgeSession): Effect.Effect<void> =>
     clientCaps.protocolVersion === 2
@@ -1006,7 +1027,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
             yield* emitRunningStateUpdate(bridge)
           }
           yield* log.debug(`[frame] emit ${update.sessionUpdate}`)
-          yield* emitNotification("session/update", { sessionId: bridge.id, update })
+          yield* emitNotification("session/update", {
+            sessionId: bridge.id,
+            update: withChunkMessageId(bridge, update)
+          })
           if (Option.isSome(turnNow) && CONTENT_UPDATES.has(update.sessionUpdate)) {
             turnNow.value.emittedContent = true
           }
@@ -1153,7 +1177,10 @@ const makeServer = (deps: AcpServerDeps): AcpServer["Service"] => {
           }
           emitted++
           yield* log.debug(`[child-frame] emit ${update.sessionUpdate} (${update.toolCallId ?? "-"})`)
-          yield* emitNotification("session/update", { sessionId: bridge.id, update })
+          yield* emitNotification("session/update", {
+            sessionId: bridge.id,
+            update: withChunkMessageId(bridge, update)
+          })
         }
         if (emitted > 0) {
           yield* clearQuiet(bridge)
