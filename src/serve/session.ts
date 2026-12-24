@@ -515,6 +515,10 @@ const makeSession = <E>(
     // pump death arriving after a reconnect already landed) is ignored — it
     // must not wipe the fresh connection or notify the Client (issue #5).
     const channelGenRef = Ref.makeUnsafe(0)
+    // The current channel's own child Scope. Each dial gets one so a superseded
+    // channel's socket + pump can be torn down independently of the session
+    // Scope (a reconnect on a still-live channel must not leave it open).
+    const channelScopeRef = Ref.makeUnsafe<Option.Option<ScopeType.Closeable>>(Option.none())
     const disposedRef = Ref.makeUnsafe(false)
 
     // ---- issue #5: watchdog, lazy reconnection, fail-fast exit -------------
@@ -545,19 +549,42 @@ const makeSession = <E>(
 
     /**
      * Drop every cached connection artifact (issue #5 state invalidation).
-     * Listener disposers captured on a dead channel only ever write to that
-     * dead channel (their writes are tolerated inside the disposer), so they
-     * are dropped without draining. Clearing subscribedRef forces the
-     * conversation re-subscription to happen on the fresh channel.
+     * Listener disposers are drained first so the daemon unregisters the old
+     * listeners while the channel can still carry the write (a dead channel's
+     * disposer tolerates its own write failure). Clearing subscribedRef forces
+     * the conversation re-subscription to happen on the fresh channel.
+     *
+     * The superseded channel's own Scope is closed here. A reconnect triggered
+     * while the channel is still live (status-file mismatch, preflight timeout,
+     * or resubscribe failure) would otherwise leave the old socket, its
+     * listeners, and its daemon-side conversation subscription alive: the
+     * daemon keys subscriptions by per-connection id, so the fresh channel's
+     * subscribe does NOT replace the old one, and every subsequent frame is
+     * delivered once per leaked channel — duplicating streamed text N times.
+     * The channel generation is bumped BEFORE the close so the dying pump's
+     * close handler is recognised as superseded and never reaches the app. A
+     * channel that died on its own is already settled (its own fiber called
+     * failAll → onChannelClosed): its Scope is left for the session Scope to
+     * reap, because closing it from that fiber would self-interrupt.
      */
     const invalidateConnection: Effect.Effect<void> = Effect.gen(function* () {
-      listenerDisposers.splice(0)
+      yield* Ref.update(channelGenRef, (gen) => gen + 1)
+      const oldChannel = yield* Ref.getAndSet(channelRef, Option.none())
+      const oldScope = yield* Ref.getAndSet(channelScopeRef, Option.none())
+      for (const disposer of listenerDisposers.splice(0)) {
+        yield* disposer
+      }
       childSubscriptionIds.clear()
-      yield* Ref.set(channelRef, Option.none())
       yield* Ref.set(connectionRef, Option.none())
       yield* Ref.set(subscribedRef, false)
       yield* Ref.set(mainSubscriptionIdRef, Option.none())
       yield* Ref.update(connectionEpoch, (epoch) => epoch + 1)
+      if (Option.isSome(oldScope)) {
+        const wasSettled = Option.isSome(oldChannel) && oldChannel.value.isSettled
+        if (!wasSettled) {
+          yield* ScopeType.close(oldScope.value, Exit.succeed(undefined))
+        }
+      }
     })
 
     /**
@@ -614,23 +641,35 @@ const makeSession = <E>(
       // stale and cannot wipe the in-flight connection state.
       const channelGen = (yield* Ref.get(channelGenRef)) + 1
       yield* Ref.set(channelGenRef, channelGen)
-      const channel = yield* ChannelClient.connect(
-        wsUrl,
-        { "x-zcode-rpc-host-capability": capability },
-        {
-          onRequest: handlers.onRequest,
-          // Issue #5 state invalidation: a channel close first drops the
-          // cached connection metadata, then reaches the app handler — but
-          // only for the channel that is still current (a late close from a
-          // superseded channel is ignored).
-          onClose: onChannelClosed(channelGen)
-        },
-        log
-      ).pipe(
-        ScopeType.provide(scope),
-        Effect.provideService(Socket.WebSocketConstructor, wsConstructor),
-        Effect.mapError((cause) => new SessionError({ message: renderError(cause) }))
+      // Each channel gets its own child Scope so invalidateConnection can tear
+      // a still-live superseded channel down (closing the parent session Scope
+      // would also close it, but only at session end).
+      const channelScope = yield* ScopeType.fork(scope)
+      const outcome = yield* Effect.result(
+        ChannelClient.connect(
+          wsUrl,
+          { "x-zcode-rpc-host-capability": capability },
+          {
+            onRequest: handlers.onRequest,
+            // Issue #5 state invalidation: a channel close first drops the
+            // cached connection metadata, then reaches the app handler — but
+            // only for the channel that is still current (a late close from a
+            // superseded channel is ignored).
+            onClose: onChannelClosed(channelGen)
+          },
+          log
+        ).pipe(
+          ScopeType.provide(channelScope),
+          Effect.provideService(Socket.WebSocketConstructor, wsConstructor),
+          Effect.mapError((cause) => new SessionError({ message: renderError(cause) }))
+        )
       )
+      if (Result.isFailure(outcome)) {
+        yield* ScopeType.close(channelScope, Exit.succeed(undefined))
+        return yield* Effect.fromResult(outcome)
+      }
+      const channel = outcome.success
+      yield* Ref.set(channelScopeRef, Option.some(channelScope))
       yield* Ref.set(channelRef, Option.some(channel))
       yield* log.debug(`[session] channel ready ${wsUrl.replace(/token=[^&]*/, "token=…")}`)
       return channel

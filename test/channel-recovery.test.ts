@@ -261,6 +261,138 @@ describe("Channel recovery (issue #5)", () => {
     }
   })
 
+  test("reconnecting a still-live channel closes it so frames are never delivered twice", async () => {
+    // A live channel superseded by a reconnect (status-file mismatch) must be
+    // torn down: its socket closed and its listeners dropped. Otherwise the
+    // daemon keeps both connection scopes' subscriptions alive (it keys them by
+    // per-connection id), and every conversation frame is folded once per
+    // leaked channel — the live-incident 4x duplicated streamed text.
+    interface FakeServer {
+      readonly server: ReturnType<typeof Bun.serve>
+      readonly calls: Array<ServerCall>
+      readonly closes: () => number
+      readonly pushFrame: (update: string) => void
+      readonly open: () => boolean
+    }
+    const makeServer = (): FakeServer => {
+      const calls: Array<ServerCall> = []
+      const frameListenerIds: Array<number> = []
+      let ws: { send: (data: Uint8Array) => number; readonly readyState: number } | undefined
+      let closes = 0
+      const server = Bun.serve({
+        port: 0,
+        fetch(req, server) {
+          if (server.upgrade(req)) return
+          return new Response("Not found", { status: 404 })
+        },
+        websocket: {
+          open(socket) {
+            ws = socket as unknown as typeof ws
+            socket.send(encodeRpcMessage([MSG.Initialize]))
+          },
+          close() {
+            closes += 1
+          },
+          message(socket, msg) {
+            const raw = typeof msg === "string" ? Buffer.from(msg) : new Uint8Array(msg)
+            const decoded = decodeRpcMessage(raw)
+            const type = decoded.header[0]
+            if (type === MSG.EventListen) {
+              if (decoded.header[3] === "onDynamicConversationFrame") {
+                frameListenerIds.push(decoded.header[1] as number)
+              }
+              return
+            }
+            if (type !== MSG.Promise) return
+            const id = decoded.header[1] as number
+            const channel = decoded.header[2] as string
+            const method = decoded.header[3] as string
+            calls.push({ channel, method })
+            const reply = (body: unknown) => socket.send(encodeRpcMessage([MSG.PromiseSuccess, id], body))
+            if (channel === "project" && method === "saveProject") reply({ project: { id: "proj-1" } })
+            else if (channel === "zcode-agent" && method === "initialize") reply({ ok: true })
+            else if (channel === "zcode-session" && method === "createSession") reply({ sessionId: "daemon-sess-1" })
+            else if (channel === "zcode-agent" && method === "subscribeConversationV4")
+              reply({ ack: { subscriptionId: "sub-1" } })
+            else if (channel === "zcode-agent" && method === "helloConversationV4") reply({ hello: true })
+            else if (channel === "zcode-agent" && method === "sendPrompt") reply({ ok: true })
+            else if (channel === "skills" && method === "list") reply({ skills: [] })
+            else reply({})
+          }
+        }
+      })
+      return {
+        server,
+        calls,
+        closes: () => closes,
+        open: () => ws !== undefined,
+        pushFrame: (update) => {
+          if (ws === undefined) return
+          for (const id of frameListenerIds) {
+            try {
+              ws.send(encodeRpcMessage([MSG.EventFire, id], { topic: "conversation/daemon-sess-1", update }))
+            } catch {
+              // socket already closed
+            }
+          }
+        }
+      }
+    }
+
+    const server1 = makeServer()
+    const server2 = makeServer()
+    const conn1 = connectionTo("localhost", server1.server.port ?? 0, 111, 1)
+    const conn2 = connectionTo("localhost", server2.server.port ?? 0, 222, 2)
+    const currentStatus: { value: ServerStatus | undefined } = { value: conn1.status }
+    const daemon = daemonFake([conn1, conn2], currentStatus)
+
+    const frames: Array<string> = []
+    const prog = Effect.gen(function* () {
+      const factory = yield* ServeSessionFactory
+      const session = yield* factory.create("/test/workspace", {
+        onConversationFrame: (frame) =>
+          Effect.sync(() => {
+            frames.push(String((frame as { update?: unknown }).update))
+          }),
+        onChildFrame: () => Effect.void,
+        onLifecycle: () => Effect.void,
+        onRequest: () => Effect.succeed(undefined),
+        onClosed: () => Effect.void
+      })
+      yield* session.createSession()
+
+      // A frame on the original channel flows once.
+      server1.pushFrame("before")
+      yield* Effect.sleep("50 millis")
+      expect(frames).toEqual(["before"])
+
+      // The status file reports a new daemon process while server1 is still
+      // accepting sockets — the next Turn reconnects onto a fresh channel.
+      currentStatus.value = conn2.status
+      yield* session.sendPrompt("after silent restart")
+
+      // The superseded live channel was closed (its socket torn down).
+      yield* Effect.sleep("50 millis")
+      expect(server1.closes()).toBeGreaterThanOrEqual(1)
+
+      // A frame from the leaked old channel, if one could still reach it, must
+      // not be folded; only the fresh channel's frame is delivered.
+      server1.pushFrame("leaked")
+      server2.pushFrame("fresh")
+      yield* Effect.sleep("50 millis")
+      expect(frames).toEqual(["before", "fresh"])
+
+      yield* session.dispose
+    })
+
+    try {
+      await Effect.runPromise(provideTestLayers(daemon, exitFake([]), prog))
+    } finally {
+      server1.server.stop(true)
+      server2.server.stop(true)
+    }
+  })
+
   test("recovery budget exhaustion exits the Bridge (fail-fast fallback)", async () => {
     const exits: Array<string> = []
     const bridgeExit = BridgeExit.of({
