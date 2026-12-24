@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.11 — 2026-12-25
+
+### Bug Fixes
+- fix(acp): forward zcode row entityId as ACP messageId on text chunks (b5eb06f) — @panudetjt, CommandCodeBot
+- fix(acp): close superseded live channel on reconnect to stop duplicated frames (0494a37) — @panudetjt, CommandCodeBot
+
 ## v0.7.10 — 2026-12-21
 
 ### Bug Fixes
